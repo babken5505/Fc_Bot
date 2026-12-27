@@ -39,6 +39,7 @@ class Settings:
     telegram_bot_token: str
     poll_interval_minutes: int = 15
     code_poll_interval_minutes: int = 10
+    player_poll_interval_minutes: int = 30
     reset_utc_hour: int = 1
     reset_utc_minute: int = 0
     weekly_reset_weekday: int = 3  # 0=Mon .. 3=Thu .. 6=Sun
@@ -63,6 +64,7 @@ class Settings:
 
         poll_minutes = max(1, _int_env("POLL_INTERVAL_MINUTES", 15))
         code_poll_minutes = max(1, _int_env("CODE_POLL_INTERVAL_MINUTES", 10))
+        player_poll_minutes = max(1, _int_env("PLAYER_POLL_INTERVAL_MINUTES", 30))
         reset_hour = _int_env("RESET_UTC_HOUR", 1)
         reset_minute = _int_env("RESET_UTC_MINUTE", 0)
         weekly_weekday = _int_env("WEEKLY_RESET_WEEKDAY", 3)
@@ -79,6 +81,7 @@ class Settings:
             telegram_bot_token=token,
             poll_interval_minutes=poll_minutes,
             code_poll_interval_minutes=code_poll_minutes,
+            player_poll_interval_minutes=player_poll_minutes,
             reset_utc_hour=reset_hour,
             reset_utc_minute=reset_minute,
             weekly_reset_weekday=weekly_weekday,

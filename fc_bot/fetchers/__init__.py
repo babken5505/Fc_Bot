@@ -1,12 +1,22 @@
-"""Data fetchers for EA Sports FC Mobile news, events, and redeem codes."""
+"""Data fetchers for EA Sports FC Mobile news, events, redeem codes, and RenderZ players."""
 
 from fc_bot.fetchers.codes_fetcher import CodesFetcher, parse_redeem_codes_html
 from fc_bot.fetchers.news_fetcher import NewsFetcher, parse_ea_news_html, parse_rss_feed
+from fc_bot.fetchers.players_fetcher import (
+    PlayersFetcher,
+    parse_renderz_home_latest,
+    parse_renderz_player_detail,
+    parse_renderz_players_page,
+)
 
 __all__ = [
     "CodesFetcher",
     "NewsFetcher",
+    "PlayersFetcher",
     "parse_ea_news_html",
     "parse_redeem_codes_html",
+    "parse_renderz_home_latest",
+    "parse_renderz_player_detail",
+    "parse_renderz_players_page",
     "parse_rss_feed",
 ]

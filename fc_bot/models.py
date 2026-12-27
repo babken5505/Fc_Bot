@@ -40,9 +40,39 @@ class EventCountdown:
 
 
 @dataclass(frozen=True)
+class PlayerCard:
+    asset_id: int
+    name: str
+    card_name: str
+    ovr: int
+    position: str
+    program: str = ""
+    section: str = "latest"  # "latest" | "top"
+    image_url: str = ""
+    pac: int = 0
+    sho: int = 0
+    pas: int = 0
+    dri: int = 0
+    def_stat: int = 0
+    phy: int = 0
+    skill_moves: int = 0
+    weak_foot: int = 0
+    preferred_foot: str = ""
+    work_rate: str = ""
+    height_cm: int = 0
+    meta_rating: float = 0.0
+    base_price: int = 0
+    auctionable: bool = True
+    playstyles: tuple[str, ...] = ()
+    detailed_stats: tuple[tuple[str, int], ...] = ()
+    added_at: str = ""
+
+
+@dataclass(frozen=True)
 class Subscriber:
     chat_id: int
     news_enabled: bool = True
     codes_enabled: bool = True
     resets_enabled: bool = True
+    players_enabled: bool = True
     created_at: str = ""

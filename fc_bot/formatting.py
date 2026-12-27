@@ -6,7 +6,7 @@ from datetime import datetime, timezone
 
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup
 
-from fc_bot.models import EventCountdown, NewsItem, RedeemCode, Subscriber
+from fc_bot.models import EventCountdown, NewsItem, PlayerCard, RedeemCode, Subscriber
 from fc_bot.schedule_utils import (
     WEEKDAY_NAMES,
     format_timedelta,
@@ -80,14 +80,17 @@ def main_menu_keyboard() -> InlineKeyboardMarkup:
         [
             [
                 InlineKeyboardButton("📰 Picture News", callback_data="menu:news"),
+                InlineKeyboardButton("⚽ New Players", callback_data="menu:players"),
+            ],
+            [
                 InlineKeyboardButton("🎁 Redeem Codes", callback_data="menu:codes"),
-            ],
-            [
                 InlineKeyboardButton("⏰ Reset Timers", callback_data="menu:reset"),
-                InlineKeyboardButton("📅 Events", callback_data="menu:events"),
             ],
             [
+                InlineKeyboardButton("📅 Events", callback_data="menu:events"),
                 InlineKeyboardButton("🔄 Check Now", callback_data="menu:refresh"),
+            ],
+            [
                 InlineKeyboardButton("⚙️ Alert Settings", callback_data="menu:settings"),
             ],
         ]
@@ -113,6 +116,12 @@ def settings_keyboard(sub: Subscriber) -> InlineKeyboardMarkup:
                 InlineKeyboardButton(
                     f"📰 News & Events Alerts: {icon(sub.news_enabled)}",
                     callback_data="toggle:news",
+                )
+            ],
+            [
+                InlineKeyboardButton(
+                    f"⚽ New Player Alerts: {icon(sub.players_enabled)}",
+                    callback_data="toggle:players",
                 )
             ],
             [
@@ -186,11 +195,177 @@ def news_alert_keyboard(item: NewsItem) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(rows)
 
 
+def format_coins(amount: int) -> str:
+    if amount <= 0:
+        return ""
+    if amount >= 1_000_000_000:
+        return f"{amount / 1_000_000_000:.2f}B".rstrip("0").rstrip(".")
+    if amount >= 1_000_000:
+        return f"{amount / 1_000_000:.1f}M".rstrip("0").rstrip(".")
+    if amount >= 1_000:
+        return f"{amount / 1_000:.0f}K"
+    return str(amount)
+
+
+def players_browser_keyboard(
+    player: PlayerCard,
+    *,
+    section: str,
+    index: int,
+    total: int,
+) -> InlineKeyboardMarkup:
+    rows: list[list[InlineKeyboardButton]] = []
+
+    if total > 1:
+        prev_idx = (index - 1) % total
+        next_idx = (index + 1) % total
+        rows.append(
+            [
+                InlineKeyboardButton("⬅️ Prev", callback_data=f"players:page:{section}:{prev_idx}"),
+                InlineKeyboardButton(f"⚽ {index + 1} / {total}", callback_data="players:noop"),
+                InlineKeyboardButton("Next ➡️", callback_data=f"players:page:{section}:{next_idx}"),
+            ]
+        )
+
+    latest_label = "✅ 🆕 Latest Drops" if section == "latest" else "🆕 Latest Drops"
+    top_label = "✅ 🔥 Top New OVR" if section == "top" else "🔥 Top New OVR"
+    rows.append(
+        [
+            InlineKeyboardButton(latest_label, callback_data="players:tab:latest"),
+            InlineKeyboardButton(top_label, callback_data="players:tab:top"),
+        ]
+    )
+
+    action_row: list[InlineKeyboardButton] = []
+    if player.detailed_stats:
+        action_row.append(InlineKeyboardButton("📊 Full Stats", callback_data=f"players:stats:{player.asset_id}"))
+    action_row.append(InlineKeyboardButton("🔄 Refresh", callback_data=f"players:refresh:{section}"))
+    action_row.append(InlineKeyboardButton("🏠 Menu", callback_data="menu:home_new"))
+    rows.append(action_row)
+    return InlineKeyboardMarkup(rows)
+
+
+def player_alert_keyboard(player: PlayerCard) -> InlineKeyboardMarkup:
+    rows: list[list[InlineKeyboardButton]] = []
+    if player.detailed_stats:
+        rows.append([InlineKeyboardButton("📊 Full Stats", callback_data=f"players:stats:{player.asset_id}")])
+    rows.append([InlineKeyboardButton("⚽ Browse New Players", callback_data="menu:players")])
+    return InlineKeyboardMarkup(rows)
+
+
+def format_player_card_caption(
+    player: PlayerCard,
+    *,
+    section: str | None = None,
+    index: int | None = None,
+    total: int | None = None,
+) -> str:
+    """Format a RenderZ player card caption (<= 1024 chars) readable right inside Telegram."""
+    sec = section or player.section
+    sec_label = "🔥 Top New OVR" if sec == "top" else "🆕 Latest Drops"
+    counter = f"  •  <b>{index + 1}/{total}</b>" if (index is not None and total is not None) else ""
+
+    lines = [
+        f"⚽ <b>New Players • {sec_label}</b>{counter}",
+        f"<b>{esc(player.name)} — {player.ovr} OVR ({esc(player.position)})</b>",
+    ]
+
+    meta_bits: list[str] = []
+    if player.program:
+        meta_bits.append(f"🏷️ {esc(player.program)}")
+    if player.meta_rating > 0:
+        meta_bits.append(f"⭐ Meta {player.meta_rating:.1f}")
+    if not player.auctionable:
+        meta_bits.append("🔒 Untradeable")
+    elif player.base_price > 0:
+        meta_bits.append(f"💰 {format_coins(player.base_price)} Coins")
+    if meta_bits:
+        lines.append(f"<i>{' • '.join(meta_bits)}</i>")
+
+    if any((player.pac, player.sho, player.pas, player.dri, player.def_stat, player.phy)):
+        if player.position.upper() == "GK":
+            lines.append(
+                f"\n🧤 DIV <b>{player.pac}</b>  |  🤲 POS <b>{player.sho}</b>  |  🖐️ HAN <b>{player.pas}</b>\n"
+                f"⚡ REF <b>{player.dri}</b>  |  🦵 KIC <b>{player.def_stat}</b>  |  💪 PHY <b>{player.phy}</b>"
+            )
+        else:
+            lines.append(
+                f"\n⚡ PAC <b>{player.pac}</b>  |  🎯 SHO <b>{player.sho}</b>  |  🎨 PAS <b>{player.pas}</b>\n"
+                f"🪄 DRI <b>{player.dri}</b>  |  🛡️ DEF <b>{player.def_stat}</b>  |  💪 PHY <b>{player.phy}</b>"
+            )
+
+    profile_bits: list[str] = []
+    if player.skill_moves:
+        profile_bits.append(f"Skill: {player.skill_moves}★")
+    if player.weak_foot:
+        profile_bits.append(f"WF: {player.weak_foot}★")
+    if player.preferred_foot:
+        profile_bits.append(f"Foot: {esc(player.preferred_foot)}")
+    if player.work_rate:
+        profile_bits.append(f"WR: {esc(player.work_rate)}")
+    if player.height_cm:
+        profile_bits.append(f"{player.height_cm}cm")
+    if profile_bits:
+        lines.append("\n" + " • ".join(profile_bits))
+
+    if player.playstyles:
+        lines.append(f"✨ <b>PlayStyles:</b> {esc(', '.join(player.playstyles))}")
+
+    footer_bits = ["Source: RenderZ"]
+    if player.added_at:
+        footer_bits.append(f"Added {esc(player.added_at)}")
+    lines.append(f"\n<i>{' • '.join(footer_bits)}</i>")
+
+    caption = "\n".join(lines)
+    if len(caption) > 1020:
+        caption = caption[:1017].rstrip() + "..."
+    return caption
+
+
+_STAT_GROUPS_OUTFIELD: list[tuple[str, list[tuple[str, str]]]] = [
+    ("⚡ Pace", [("acc", "Acceleration"), ("spd", "Sprint Speed")]),
+    ("🎯 Shooting", [("pos", "Positioning"), ("fin", "Finishing"), ("sho", "Shot Power"), ("lsa", "Long Shots"), ("vol", "Volleys"), ("pen", "Penalties")]),
+    ("🎨 Passing", [("vis", "Vision"), ("cro", "Crossing"), ("frk", "Free Kick"), ("spa", "Short Pass"), ("lpa", "Long Pass"), ("cur", "Curve")]),
+    ("🪄 Dribbling", [("agi", "Agility"), ("bal", "Balance"), ("rea", "Reactions"), ("bac", "Ball Control"), ("dri", "Dribbling")]),
+    ("🛡️ Defending", [("mrk", "Marking"), ("stt", "Stand Tackle"), ("slt", "Slide Tackle"), ("awr", "Awareness"), ("hea", "Heading")]),
+    ("💪 Physical", [("jmp", "Jumping"), ("str", "Strength"), ("agg", "Aggression"), ("sta", "Stamina")]),
+]
+
+_STAT_GROUPS_GK: list[tuple[str, list[tuple[str, str]]]] = [
+    ("🧤 Goalkeeping", [("gkd", "GK Diving"), ("gkp", "GK Positioning"), ("han", "GK Handling"), ("ref", "GK Reflexes"), ("gkk", "GK Kicking")]),
+    ("💪 Physical & Reactions", [("rea", "Reactions"), ("jmp", "Jumping"), ("str", "Strength"), ("agi", "Agility"), ("lpa", "Long Pass")]),
+]
+
+
+def format_player_full_stats(player: PlayerCard) -> str:
+    """Format the full detailed RenderZ stat breakdown right inside Telegram."""
+    stats_map = dict(player.detailed_stats)
+    lines = [
+        f"📊 <b>{esc(player.name)} — {player.ovr} OVR ({esc(player.position)})</b>",
+    ]
+    if player.program:
+        lines.append(f"<i>{esc(player.program)} • RenderZ Full Stats</i>")
+    if not stats_map:
+        lines.append("\nDetailed stats are not available for this card yet.")
+        return "\n".join(lines)
+
+    groups = _STAT_GROUPS_GK if player.position.upper() == "GK" else _STAT_GROUPS_OUTFIELD
+    for heading, fields in groups:
+        vals = [f"{label}: <b>{stats_map[key]}</b>" for key, label in fields if key in stats_map]
+        if vals:
+            lines.append(f"\n<b>{heading}</b>\n" + " • ".join(vals))
+
+    if "total" in stats_map:
+        lines.append(f"\n🧮 <b>Total Stats:</b> {stats_map['total']}")
+    return "\n".join(lines)
+
+
 def format_welcome_message() -> str:
     return (
         "⚽ <b>Welcome to FC Mobile Info Bot!</b>\n\n"
         "You are now subscribed to automatic alerts for:\n"
         "• 🖼️ <b>Picture News, Patch Notes &amp; Live Events</b> (read right in Telegram)\n"
+        "• ⚽ <b>New Players Chapter (from RenderZ)</b> — card pics, OVR &amp; full stats\n"
         "• 🎁 <b>Active Redeem Codes &amp; Free Rewards</b>\n"
         "• ⏰ <b>Daily &amp; Weekly Reset + Event Countdown Reminders</b>\n\n"
         "Use the buttons below or type /help to see all commands."
@@ -201,6 +376,7 @@ def format_help_message() -> str:
     return (
         "⚽ <b>FC Mobile Bot Commands</b>\n\n"
         "🖼️ /news — Browse FC Mobile picture news right inside Telegram\n"
+        "⚽ /players — New Players chapter (Latest Drops &amp; Top New OVR from RenderZ)\n"
         "🎁 /codes — Active FC Mobile redeem codes (tap to copy)\n"
         "⏰ /reset — Live countdown to Daily &amp; Weekly resets\n"
         "📅 /events — View your tracked event countdowns\n"

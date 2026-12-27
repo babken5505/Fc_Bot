@@ -14,7 +14,7 @@ from telegram.ext import (
 )
 
 from fc_bot.config import Settings
-from fc_bot.fetchers import CodesFetcher, NewsFetcher
+from fc_bot.fetchers import CodesFetcher, NewsFetcher, PlayersFetcher
 from fc_bot.fetchers.http_client import build_async_client
 from fc_bot.health import HealthServer
 from fc_bot.formatting import (
@@ -27,15 +27,19 @@ from fc_bot.formatting import (
     format_news_card_caption,
     format_news_digest,
     format_news_full_article,
+    format_player_card_caption,
+    format_player_full_stats,
     format_reset_status,
     format_welcome_message,
     main_menu_keyboard,
     news_alert_keyboard,
     news_browser_keyboard,
+    player_alert_keyboard,
+    players_browser_keyboard,
     redeem_keyboard,
     settings_keyboard,
 )
-from fc_bot.models import NewsItem, RedeemCode
+from fc_bot.models import NewsItem, PlayerCard, RedeemCode
 from fc_bot.schedule_utils import WEEKDAY_NAMES, format_timedelta, parse_event_time_utc
 from fc_bot.storage import Storage
 
@@ -51,11 +55,13 @@ class FCMobileBot:
         storage: Storage | None = None,
         news_fetcher: NewsFetcher | None = None,
         codes_fetcher: CodesFetcher | None = None,
+        players_fetcher: PlayersFetcher | None = None,
     ) -> None:
         self.settings = settings
         self.storage = storage or Storage(settings.db_path)
         self.news_fetcher = news_fetcher or NewsFetcher(extra_rss_feeds=settings.extra_rss_feeds)
         self.codes_fetcher = codes_fetcher or CodesFetcher()
+        self.players_fetcher = players_fetcher or PlayersFetcher()
         self._health_server: HealthServer | None = None
 
         if settings.default_chat_id is not None:
@@ -74,6 +80,7 @@ class FCMobileBot:
         app.add_handler(CommandHandler("start", self.cmd_start))
         app.add_handler(CommandHandler("help", self.cmd_help))
         app.add_handler(CommandHandler("news", self.cmd_news))
+        app.add_handler(CommandHandler("players", self.cmd_players))
         app.add_handler(CommandHandler("codes", self.cmd_codes))
         app.add_handler(CommandHandler("refresh", self.cmd_refresh))
         app.add_handler(CommandHandler("reset", self.cmd_reset))
@@ -102,6 +109,7 @@ class FCMobileBot:
             [
                 BotCommand("start", "Subscribe & open main menu"),
                 BotCommand("news", "Browse FC Mobile picture news in Telegram"),
+                BotCommand("players", "New Players chapter & card stats from RenderZ"),
                 BotCommand("codes", "Active FC Mobile redeem codes"),
                 BotCommand("reset", "Daily & weekly reset countdown timers"),
                 BotCommand("events", "View tracked event countdowns"),
@@ -141,6 +149,14 @@ class FCMobileBot:
             interval=self.settings.code_poll_interval_minutes * 60,
             first=10,
             name="poll_codes",
+        )
+
+        # Poll RenderZ new players every PLAYER_POLL_INTERVAL_MINUTES (first run after 15s)
+        jq.run_repeating(
+            self.job_poll_players,
+            interval=self.settings.player_poll_interval_minutes * 60,
+            first=15,
+            name="poll_players",
         )
 
         # Check custom event countdown thresholds every minute
@@ -382,6 +398,142 @@ class FCMobileBot:
                 logger.warning("send_media_group upload failed: %s", exc)
         await self._safe_send(context, chat_id, "⚠️ Could not load extra photos right now.")
 
+    # --- RenderZ New Players helpers ---
+
+    async def _safe_send_player_card(
+        self,
+        context: ContextTypes.DEFAULT_TYPE,
+        chat_id: int,
+        player: PlayerCard,
+        *,
+        caption: str | None = None,
+        reply_markup=None,
+    ) -> None:
+        text = caption if caption is not None else format_player_card_caption(player)
+        if player.image_url:
+            try:
+                await context.bot.send_photo(
+                    chat_id=chat_id,
+                    photo=player.image_url,
+                    caption=text,
+                    parse_mode=ParseMode.HTML,
+                    reply_markup=reply_markup,
+                )
+                return
+            except Forbidden:
+                logger.info("Chat %s blocked the bot; removing subscriber.", chat_id)
+                self.storage.remove_subscriber(chat_id)
+                return
+            except TelegramError as exc:
+                logger.debug("Player send_photo by URL failed for %s (%s); trying direct upload.", player.image_url, exc)
+                img_bytes = await self._download_image_bytes(player.image_url)
+                if img_bytes is not None:
+                    try:
+                        await context.bot.send_photo(
+                            chat_id=chat_id,
+                            photo=img_bytes,
+                            caption=text,
+                            parse_mode=ParseMode.HTML,
+                            reply_markup=reply_markup,
+                        )
+                        return
+                    except Forbidden:
+                        self.storage.remove_subscriber(chat_id)
+                        return
+                    except TelegramError as upload_exc:
+                        logger.warning("Player send_photo upload failed for chat %s: %s", chat_id, upload_exc)
+
+        await self._safe_send(context, chat_id, text, reply_markup=reply_markup, disable_web_page_preview=True)
+
+    async def _load_players(
+        self,
+        section: str = "latest",
+        limit: int = 12,
+        *,
+        force_refresh: bool = False,
+    ) -> list[PlayerCard]:
+        sec = "top" if section == "top" else "latest"
+        players: list[PlayerCard] = []
+        if not force_refresh:
+            players = self.storage.list_players(section=sec, limit=limit)
+        if force_refresh or not players:
+            fetched = await self.players_fetcher.fetch_all()
+            if fetched:
+                self.storage.record_players(fetched)
+                self.storage.set_meta("players_seeded", "1")
+            players = self.storage.list_players(section=sec, limit=limit)
+            if not players:
+                fallback_sec = "latest" if sec == "top" else "top"
+                players = self.storage.list_players(section=fallback_sec, limit=limit)
+        return players
+
+    async def _send_players_browser_card(
+        self,
+        context: ContextTypes.DEFAULT_TYPE,
+        chat_id: int,
+        players: list[PlayerCard],
+        *,
+        section: str = "latest",
+        index: int = 0,
+    ) -> None:
+        if not players:
+            await self._safe_send(
+                context,
+                chat_id,
+                "⚽ <b>New Players (RenderZ)</b>\n\nNo players fetched yet. Tap <b>Check Now</b> or run /refresh.",
+                reply_markup=main_menu_keyboard(),
+            )
+            return
+        idx = index % len(players)
+        player = players[idx]
+        caption = format_player_card_caption(player, section=section, index=idx, total=len(players))
+        kb = players_browser_keyboard(player, section=section, index=idx, total=len(players))
+        await self._safe_send_player_card(context, chat_id, player, caption=caption, reply_markup=kb)
+
+    async def _edit_players_browser_card(
+        self,
+        query,
+        context: ContextTypes.DEFAULT_TYPE,
+        chat_id: int,
+        players: list[PlayerCard],
+        *,
+        section: str = "latest",
+        index: int = 0,
+    ) -> None:
+        if not players:
+            await self._send_players_browser_card(context, chat_id, [], section=section)
+            return
+        idx = index % len(players)
+        player = players[idx]
+        caption = format_player_card_caption(player, section=section, index=idx, total=len(players))
+        kb = players_browser_keyboard(player, section=section, index=idx, total=len(players))
+
+        if player.image_url and query.message and query.message.photo:
+            try:
+                await query.edit_message_media(
+                    media=InputMediaPhoto(media=player.image_url, caption=caption, parse_mode=ParseMode.HTML),
+                    reply_markup=kb,
+                )
+                return
+            except BadRequest as exc:
+                if "message is not modified" in str(exc).lower():
+                    return
+                logger.debug("Player edit_message_media URL failed (%s); trying direct bytes.", exc)
+                img_bytes = await self._download_image_bytes(player.image_url)
+                if img_bytes is not None:
+                    try:
+                        await query.edit_message_media(
+                            media=InputMediaPhoto(media=img_bytes, caption=caption, parse_mode=ParseMode.HTML),
+                            reply_markup=kb,
+                        )
+                        return
+                    except TelegramError as upload_exc:
+                        logger.warning("Player edit_message_media upload failed: %s", upload_exc)
+            except TelegramError as exc:
+                logger.warning("Player edit_message_media failed: %s", exc)
+
+        await self._send_players_browser_card(context, chat_id, players, section=section, index=idx)
+
     # --- Background jobs ---
 
     async def job_poll_news(self, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -435,6 +587,37 @@ class FCMobileBot:
         kb = redeem_keyboard()
         for sub in subscribers:
             await self._safe_send(context, sub.chat_id, text, reply_markup=kb)
+
+    async def job_poll_players(self, context: ContextTypes.DEFAULT_TYPE) -> None:
+        players = await self.players_fetcher.fetch_all()
+        if not players:
+            return
+        new_players = self.storage.record_players(players)
+        seeded = self.storage.get_meta("players_seeded") == "1"
+        if not seeded:
+            self.storage.set_meta("players_seeded", "1")
+            logger.info("Initial RenderZ players seed stored %d players (no push alerts sent).", len(new_players))
+            return
+        if not new_players:
+            return
+
+        subscribers = self.storage.list_subscribers(players_only=True)
+        if not subscribers:
+            return
+
+        # Prioritize highest OVR new drops and cap burst size
+        highlighted = sorted(new_players, key=lambda p: p.ovr, reverse=True)[:5]
+        for player in highlighted:
+            caption = format_player_card_caption(player)
+            kb = player_alert_keyboard(player)
+            for sub in subscribers:
+                await self._safe_send_player_card(
+                    context,
+                    sub.chat_id,
+                    player,
+                    caption=caption,
+                    reply_markup=kb,
+                )
 
     async def job_pre_reset_reminder(self, context: ContextTypes.DEFAULT_TYPE) -> None:
         now = datetime.now(timezone.utc)
@@ -574,6 +757,41 @@ class FCMobileBot:
         items = await self._load_picture_news(limit=10)
         await self._send_news_browser_card(context, chat_id, items, index=0)
 
+    async def cmd_players(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        if not update.effective_chat or not update.message:
+            return
+        chat_id = update.effective_chat.id
+        section = "latest"
+        count: int | None = None
+
+        if context.args:
+            first = context.args[0].strip().lower()
+            if first in {"top", "ovr", "best", "promo", "icons"}:
+                section = "top"
+            elif first in {"latest", "new", "drops"}:
+                section = "latest"
+            else:
+                try:
+                    count = max(1, min(5, int(first)))
+                except ValueError:
+                    pass
+
+        players = await self._load_players(section=section, limit=12)
+        if count is not None and players:
+            subset = players[:count]
+            for idx, player in enumerate(subset):
+                caption = format_player_card_caption(player, section=section, index=idx, total=len(subset))
+                await self._safe_send_player_card(
+                    context,
+                    chat_id,
+                    player,
+                    caption=caption,
+                    reply_markup=player_alert_keyboard(player),
+                )
+            return
+
+        await self._send_players_browser_card(context, chat_id, players, section=section, index=0)
+
     async def cmd_codes(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         if not update.message:
             return
@@ -595,12 +813,20 @@ class FCMobileBot:
     async def cmd_refresh(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         if not update.message:
             return
-        status_msg = await update.message.reply_text("🔄 Checking EA Official News &amp; Redeem Code trackers...", parse_mode=ParseMode.HTML)
+        status_msg = await update.message.reply_text(
+            "🔄 Checking EA Official News, RenderZ New Players &amp; Redeem Code trackers...",
+            parse_mode=ParseMode.HTML,
+        )
 
         fetched_news = await self.news_fetcher.fetch_all()
         new_news = self.storage.record_news(fetched_news)
         if fetched_news:
             self.storage.set_meta("news_seeded", "1")
+
+        fetched_players = await self.players_fetcher.fetch_all()
+        new_players = self.storage.record_players(fetched_players)
+        if fetched_players:
+            self.storage.set_meta("players_seeded", "1")
 
         fetched_codes = await self.codes_fetcher.fetch_all()
         new_codes = self.storage.record_codes(fetched_codes)
@@ -610,6 +836,7 @@ class FCMobileBot:
         summary_lines = [
             "✅ <b>Refresh Complete!</b>",
             f"• News checked: <b>{len(fetched_news)}</b> found ({len(new_news)} new)",
+            f"• RenderZ players checked: <b>{len(fetched_players)}</b> found ({len(new_players)} new)",
             f"• Redeem codes checked: <b>{len(fetched_codes)}</b> active ({len(new_codes)} new)",
         ]
         await status_msg.edit_text(
@@ -823,6 +1050,56 @@ class FCMobileBot:
             await self._send_news_browser_card(context, chat_id, items, index=0)
             return
 
+        if data == "menu:players":
+            players = await self._load_players(section="latest", limit=12)
+            await self._send_players_browser_card(context, chat_id, players, section="latest", index=0)
+            return
+
+        if data == "players:noop":
+            return
+
+        if data.startswith("players:tab:"):
+            sec = data.split(":", 2)[2]
+            sec = "top" if sec == "top" else "latest"
+            players = await self._load_players(section=sec, limit=12)
+            await self._edit_players_browser_card(query, context, chat_id, players, section=sec, index=0)
+            return
+
+        if data.startswith("players:page:"):
+            parts = data.split(":")
+            sec = parts[2] if len(parts) > 2 and parts[2] == "top" else "latest"
+            try:
+                target_idx = int(parts[3]) if len(parts) > 3 else 0
+            except ValueError:
+                target_idx = 0
+            players = await self._load_players(section=sec, limit=12)
+            await self._edit_players_browser_card(query, context, chat_id, players, section=sec, index=target_idx)
+            return
+
+        if data.startswith("players:refresh:"):
+            sec = data.split(":", 2)[2]
+            sec = "top" if sec == "top" else "latest"
+            players = await self._load_players(section=sec, limit=12, force_refresh=True)
+            await self._edit_players_browser_card(query, context, chat_id, players, section=sec, index=0)
+            return
+
+        if data.startswith("players:stats:"):
+            try:
+                asset_id = int(data.split(":", 2)[2])
+            except ValueError:
+                return
+            player = self.storage.get_player_by_id(asset_id)
+            if player is None:
+                await self._safe_send(context, chat_id, "⚠️ Player not found. Tap 🔄 Refresh to reload RenderZ cards.")
+                return
+            await self._safe_send(
+                context,
+                chat_id,
+                format_player_full_stats(player),
+                reply_markup=main_menu_keyboard(),
+            )
+            return
+
         if data == "news:noop":
             return
 
@@ -903,11 +1180,16 @@ class FCMobileBot:
             return
 
         if data == "menu:refresh":
-            await query.edit_message_text("🔄 Checking all FC Mobile sources...", parse_mode=ParseMode.HTML)
+            await query.edit_message_text("🔄 Checking all FC Mobile sources (EA News, RenderZ, Codes)...", parse_mode=ParseMode.HTML)
             fetched_news = await self.news_fetcher.fetch_all()
             new_news = self.storage.record_news(fetched_news)
             if fetched_news:
                 self.storage.set_meta("news_seeded", "1")
+
+            fetched_players = await self.players_fetcher.fetch_all()
+            new_players = self.storage.record_players(fetched_players)
+            if fetched_players:
+                self.storage.set_meta("players_seeded", "1")
 
             fetched_codes = await self.codes_fetcher.fetch_all()
             new_codes = self.storage.record_codes(fetched_codes)
@@ -917,6 +1199,7 @@ class FCMobileBot:
             await query.edit_message_text(
                 "✅ <b>Refresh Complete!</b>\n"
                 f"• News checked: <b>{len(fetched_news)}</b> ({len(new_news)} new)\n"
+                f"• RenderZ players checked: <b>{len(fetched_players)}</b> ({len(new_players)} new)\n"
                 f"• Redeem codes checked: <b>{len(fetched_codes)}</b> active ({len(new_codes)} new)",
                 parse_mode=ParseMode.HTML,
                 reply_markup=main_menu_keyboard(),
@@ -937,6 +1220,8 @@ class FCMobileBot:
             key = data.split(":", 1)[1]
             if key == "news":
                 sub = self.storage.update_subscriber_prefs(chat_id, news_enabled=not sub.news_enabled)
+            elif key == "players":
+                sub = self.storage.update_subscriber_prefs(chat_id, players_enabled=not sub.players_enabled)
             elif key == "codes":
                 sub = self.storage.update_subscriber_prefs(chat_id, codes_enabled=not sub.codes_enabled)
             elif key == "resets":

@@ -16,15 +16,23 @@ from fc_bot.fetchers.news_fetcher import (
     parse_ea_news_html,
     parse_rss_feed,
 )
+from fc_bot.fetchers.players_fetcher import (
+    parse_renderz_home_latest,
+    parse_renderz_player_detail,
+    parse_renderz_players_page,
+)
 from fc_bot.formatting import (
     format_codes_list,
+    format_coins,
     format_news_alert,
     format_news_card_caption,
     format_news_full_article,
+    format_player_card_caption,
+    format_player_full_stats,
     format_reset_status,
 )
 from fc_bot.health import HealthServer
-from fc_bot.models import NewsItem, RedeemCode
+from fc_bot.models import NewsItem, PlayerCard, RedeemCode
 from fc_bot.schedule_utils import (
     format_timedelta,
     get_next_daily_reset,
@@ -407,9 +415,160 @@ def test_bot_application_and_jobs_build_cleanly(tmp_path):
         app = bot.build_application()
         assert app.job_queue is not None
         job_names = {job.name for job in app.job_queue.jobs()}
-        assert {"poll_news", "poll_codes", "check_events", "daily_reset_now", "pre_reset_reminder"} <= job_names
+        assert {"poll_news", "poll_codes", "poll_players", "check_events", "daily_reset_now", "pre_reset_reminder"} <= job_names
     finally:
         bot.storage.close()
+
+
+def test_renderz_parsers_and_player_formatting(tmp_path):
+    players_html = (
+        '<script>data:{players:['
+        '{cardMetaPosition:"CB",assetId:30925144,playerId:201535,firstName:"Raphaël",lastName:"Varane",'
+        'cardName:"Varane",position:"CB",rating:124,weakFoot:4,foot:1,source:"PROGRAM_ICONS",'
+        'workRateAtt:0,workRateDef:2,height:191,bindingXml:"PlayerCardUI_WinterWonders27_Icon_H",'
+        'playStyles:[{name:"PLAYSTYLE_ACCELERATOR"},{name:"PLAYSTYLE_STAND_TACKLE_MASTER"}],'
+        'avgStats:{avg1:151,avg2:101,avg3:133,avg4:145,avg5:161,avg6:154},'
+        'stats:{acc:153,spd:150,stt:163,mrk:162,total:3778},'
+        'priceData:{"0":{basePrice:2140000000}},auctionable:false,added:"2026-12-16T14:55:18Z",cardMeta:96.1},'
+        # Duplicate variant of Varane 124 CB should be deduplicated
+        '{cardMetaPosition:"CB",assetId:30925145,playerId:201535,firstName:"Raphaël",lastName:"Varane",'
+        'cardName:"Varane",position:"CB",rating:124,weakFoot:4,foot:1,source:"PROGRAM_ICONS"},'
+        '{cardMetaPosition:"GK",assetId:30925104,playerId:1625,firstName:"Petr",lastName:"Čech",'
+        'cardName:"Čech",position:"GK",rating:124,weakFoot:3,foot:2,source:"PROGRAM_ICONS",'
+        'avgGkStats:{avg1:158,avg2:155,avg3:152,avg4:160,avg5:142,avg6:149},'
+        'stats:{gkd:158,gkp:155,han:152,ref:160,gkk:142},auctionable:true,priceData:{"0":{basePrice:1850000000}},cardMeta:95.4}'
+        ']}</script>'
+    )
+    top_players = parse_renderz_players_page(players_html, section="top")
+    assert len(top_players) == 2
+    varane, cech = top_players[0], top_players[1]
+    assert varane.name == "Raphaël Varane"
+    assert varane.ovr == 124 and varane.position == "CB"
+    assert varane.pac == 151 and varane.def_stat == 161
+    assert varane.work_rate == "Med/High"
+    assert varane.preferred_foot == "Right"
+    assert varane.playstyles == ("Accelerator", "Stand Tackle Master")
+    assert varane.image_url == "https://renderz.app/og/players/30925144.jpg"
+    assert cech.position == "GK" and cech.pac == 158 and cech.preferred_foot == "Left"
+
+    home_html = (
+        'id:24056959,cardName:"Gakpo",rating:119,position:"LM",rank:0,cardUiStyle:"totw27_live",'
+        'auctionable:true,cardMeta:88.4,priceData:{"0":{basePrice:20300000}}'
+    )
+    latest_raw = parse_renderz_home_latest(home_html)
+    assert len(latest_raw) == 1
+    detail_html = (
+        '<html><head>'
+        '<meta property="og:title" content="Cody Gakpo 119 OVR LM - Team of the Week | FC Mobile" />'
+        '<meta property="og:description" content="Cody Gakpo 119 OVR LM (Team of the Week) in FC Mobile: PAC 148, SHO 135, PAS 138, DRI 145, DEF 95, PHY 119. 4-star skill moves, 4-star weak foot." />'
+        '<meta property="og:image" content="https://renderz.app/og/players/24056959.jpg" />'
+        '</head><body><script>id:24056959,firstName:"Cody",lastName:"Gakpo",foot:"Common_Right",'
+        'workRates:"Medium/Medium",height:"6\'4\\" (193 cm)",'
+        'avgStats:{avg1:148,avg2:135,avg3:138,avg4:145,avg5:95,avg6:119},'
+        'stats:{acc:150,spd:146,fin:135,dri:151,total:3400}</script></body></html>'
+    )
+    gakpo = parse_renderz_player_detail(detail_html, latest_raw[0])
+    assert gakpo.name == "Cody Gakpo"
+    assert gakpo.program == "Team of the Week"
+    assert gakpo.pac == 148 and gakpo.skill_moves == 4 and gakpo.weak_foot == 4 and gakpo.height_cm == 193
+
+    # Storage & formatting checks
+    db = Storage(tmp_path / "players.db")
+    try:
+        new_added = db.record_players([gakpo, varane, cech])
+        assert len(new_added) == 3
+        assert len(db.record_players([gakpo, varane, cech])) == 0
+        assert [p.asset_id for p in db.list_players(section="latest")] == [24056959]
+        assert [p.asset_id for p in db.list_players(section="top")] == [30925144, 30925104]
+        assert db.get_player_by_id(30925144).name == "Raphaël Varane"
+    finally:
+        db.close()
+
+    cap_v = format_player_card_caption(varane, section="top", index=0, total=2)
+    assert len(cap_v) <= 1024
+    assert "Raphaël Varane — 124 OVR (CB)" in cap_v
+    assert "http://" not in cap_v and "https://" not in cap_v
+    assert "Untradeable" in cap_v
+
+    cap_gk = format_player_card_caption(cech, section="top", index=1, total=2)
+    assert "DIV <b>158</b>" in cap_gk
+    assert format_coins(20300000) == "20.3M"
+    assert format_coins(2140000000) == "2.14B"
+
+    full_stats = format_player_full_stats(gakpo)
+    assert "Acceleration: <b>150</b>" in full_stats
+    assert "Total Stats:" in full_stats
+
+
+@pytest.mark.asyncio
+async def test_bot_players_polling_and_callbacks(tmp_path):
+    settings = Settings(telegram_bot_token="123456:TESTTOKEN", db_path=tmp_path / "players_bot.db")
+    storage = Storage(settings.db_path)
+    storage.upsert_subscriber(777)
+
+    p1 = PlayerCard(
+        asset_id=24056959,
+        name="Cody Gakpo",
+        card_name="Gakpo",
+        ovr=119,
+        position="LM",
+        program="Team of the Week",
+        section="latest",
+        image_url="https://renderz.app/og/players/24056959.jpg",
+        pac=148,
+        sho=135,
+        pas=138,
+        dri=145,
+        def_stat=95,
+        phy=119,
+        detailed_stats=(("acc", 150), ("spd", 146)),
+    )
+    p2 = PlayerCard(
+        asset_id=30925144,
+        name="Raphaël Varane",
+        card_name="Varane",
+        ovr=124,
+        position="CB",
+        program="Winter Wonders 27 Icon",
+        section="top",
+        image_url="https://renderz.app/og/players/30925144.jpg",
+        pac=151,
+        sho=101,
+        pas=133,
+        dri=145,
+        def_stat=161,
+        phy=154,
+        detailed_stats=(("stt", 163), ("mrk", 162)),
+    )
+    fake_players_fetcher = SimpleNamespace(fetch_all=AsyncMock(side_effect=[[p1], [p1, p2]]))
+    bot = FCMobileBot(settings, storage=storage, players_fetcher=fake_players_fetcher)
+    fake_context = SimpleNamespace(
+        bot=SimpleNamespace(send_message=AsyncMock(), send_photo=AsyncMock())
+    )
+
+    try:
+        # First poll seeds silently
+        await bot.job_poll_players(fake_context)
+        assert fake_context.bot.send_photo.call_count == 0
+
+        # Second poll pushes new Varane card photo alert
+        await bot.job_poll_players(fake_context)
+        assert fake_context.bot.send_photo.call_count == 1
+        kwargs = fake_context.bot.send_photo.call_args_list[0].kwargs
+        assert kwargs["photo"] == "https://renderz.app/og/players/30925144.jpg"
+        assert "Raphaël Varane — 124 OVR (CB)" in kwargs["caption"]
+
+        # Callback: players:stats:30925144 sends full stats in Telegram
+        query_stats = SimpleNamespace(
+            data="players:stats:30925144",
+            answer=AsyncMock(),
+            message=SimpleNamespace(photo=[object()]),
+        )
+        upd = SimpleNamespace(callback_query=query_stats, effective_chat=SimpleNamespace(id=777))
+        await bot.on_callback(upd, fake_context)
+        assert "Stand Tackle: <b>163</b>" in fake_context.bot.send_message.call_args_list[-1].kwargs["text"]
+    finally:
+        storage.close()
 
 
 @pytest.mark.asyncio
