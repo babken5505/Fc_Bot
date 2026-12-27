@@ -13,6 +13,9 @@ class NewsItem:
     source: str
     summary: str = ""
     published_at: str = ""
+    image_url: str = ""
+    body: str = ""
+    extra_images: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)

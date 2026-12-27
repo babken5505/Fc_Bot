@@ -3,9 +3,9 @@ from __future__ import annotations
 import logging
 from datetime import datetime, time, timedelta, timezone
 
-from telegram import BotCommand, Update
+from telegram import BotCommand, InputMediaPhoto, Update
 from telegram.constants import ParseMode
-from telegram.error import Forbidden, TelegramError
+from telegram.error import BadRequest, Forbidden, TelegramError
 from telegram.ext import (
     Application,
     CallbackQueryHandler,
@@ -15,6 +15,7 @@ from telegram.ext import (
 
 from fc_bot.config import Settings
 from fc_bot.fetchers import CodesFetcher, NewsFetcher
+from fc_bot.fetchers.http_client import build_async_client
 from fc_bot.health import HealthServer
 from fc_bot.formatting import (
     esc,
@@ -23,14 +24,18 @@ from fc_bot.formatting import (
     format_help_message,
     format_new_codes_alert,
     format_news_alert,
+    format_news_card_caption,
     format_news_digest,
+    format_news_full_article,
     format_reset_status,
     format_welcome_message,
     main_menu_keyboard,
+    news_alert_keyboard,
+    news_browser_keyboard,
     redeem_keyboard,
     settings_keyboard,
 )
-from fc_bot.models import RedeemCode
+from fc_bot.models import NewsItem, RedeemCode
 from fc_bot.schedule_utils import WEEKDAY_NAMES, format_timedelta, parse_event_time_utc
 from fc_bot.storage import Storage
 
@@ -96,7 +101,7 @@ class FCMobileBot:
         await app.bot.set_my_commands(
             [
                 BotCommand("start", "Subscribe & open main menu"),
-                BotCommand("news", "Latest FC Mobile news, patch notes & events"),
+                BotCommand("news", "Browse FC Mobile picture news in Telegram"),
                 BotCommand("codes", "Active FC Mobile redeem codes"),
                 BotCommand("reset", "Daily & weekly reset countdown timers"),
                 BotCommand("events", "View tracked event countdowns"),
@@ -170,7 +175,23 @@ class FCMobileBot:
             self.settings.reset_utc_minute,
         )
 
-    # --- Safe broadcast helper ---
+    # --- Safe send & picture news helpers ---
+
+    async def _download_image_bytes(self, url: str) -> bytes | None:
+        if not url:
+            return None
+        try:
+            async with build_async_client(timeout_seconds=12.0) as client:
+                resp = await client.get(url)
+                resp.raise_for_status()
+                content_type = (resp.headers.get("content-type") or "").lower()
+                if content_type and not content_type.startswith("image/"):
+                    return None
+                if resp.content and len(resp.content) <= 10 * 1024 * 1024:
+                    return resp.content
+        except Exception as exc:
+            logger.debug("Image download fallback failed for %s: %s", url, exc)
+        return None
 
     async def _safe_send(
         self,
@@ -195,6 +216,172 @@ class FCMobileBot:
         except TelegramError as exc:
             logger.warning("Failed to send message to chat %s: %s", chat_id, exc)
 
+    async def _safe_send_news_item(
+        self,
+        context: ContextTypes.DEFAULT_TYPE,
+        chat_id: int,
+        item: NewsItem,
+        *,
+        caption: str | None = None,
+        reply_markup=None,
+    ) -> None:
+        text = caption if caption is not None else format_news_alert(item)
+        if item.image_url:
+            try:
+                await context.bot.send_photo(
+                    chat_id=chat_id,
+                    photo=item.image_url,
+                    caption=text,
+                    parse_mode=ParseMode.HTML,
+                    reply_markup=reply_markup,
+                )
+                return
+            except Forbidden:
+                logger.info("Chat %s blocked the bot; removing subscriber.", chat_id)
+                self.storage.remove_subscriber(chat_id)
+                return
+            except TelegramError as exc:
+                logger.debug("send_photo by URL failed for %s (%s); trying direct upload.", item.image_url, exc)
+                img_bytes = await self._download_image_bytes(item.image_url)
+                if img_bytes is not None:
+                    try:
+                        await context.bot.send_photo(
+                            chat_id=chat_id,
+                            photo=img_bytes,
+                            caption=text,
+                            parse_mode=ParseMode.HTML,
+                            reply_markup=reply_markup,
+                        )
+                        return
+                    except Forbidden:
+                        self.storage.remove_subscriber(chat_id)
+                        return
+                    except TelegramError as upload_exc:
+                        logger.warning("send_photo upload failed for chat %s: %s", chat_id, upload_exc)
+
+        await self._safe_send(context, chat_id, text, reply_markup=reply_markup, disable_web_page_preview=True)
+
+    async def _load_picture_news(self, limit: int = 10, *, force_refresh: bool = False) -> list[NewsItem]:
+        items: list[NewsItem] = []
+        if not force_refresh:
+            items = self.storage.get_recent_news(limit=limit, with_image_only=True)
+        if force_refresh or not items:
+            fetched = await self.news_fetcher.fetch_all()
+            if fetched:
+                self.storage.record_news(fetched)
+                self.storage.set_meta("news_seeded", "1")
+            items = self.storage.get_recent_news(limit=limit, with_image_only=True)
+            if not items:
+                items = self.storage.get_recent_news(limit=limit, with_image_only=False)
+        return items
+
+    async def _send_news_browser_card(
+        self,
+        context: ContextTypes.DEFAULT_TYPE,
+        chat_id: int,
+        items: list[NewsItem],
+        index: int = 0,
+    ) -> None:
+        if not items:
+            await self._safe_send(
+                context,
+                chat_id,
+                format_news_digest([]),
+                reply_markup=main_menu_keyboard(),
+            )
+            return
+        idx = index % len(items)
+        item = items[idx]
+        caption = format_news_card_caption(item, index=idx, total=len(items))
+        kb = news_browser_keyboard(item, index=idx, total=len(items))
+        await self._safe_send_news_item(context, chat_id, item, caption=caption, reply_markup=kb)
+
+    async def _edit_news_browser_card(
+        self,
+        query,
+        context: ContextTypes.DEFAULT_TYPE,
+        chat_id: int,
+        items: list[NewsItem],
+        index: int = 0,
+    ) -> None:
+        if not items:
+            await self._safe_send(context, chat_id, format_news_digest([]), reply_markup=main_menu_keyboard())
+            return
+        idx = index % len(items)
+        item = items[idx]
+        caption = format_news_card_caption(item, index=idx, total=len(items))
+        kb = news_browser_keyboard(item, index=idx, total=len(items))
+
+        if item.image_url and query.message and query.message.photo:
+            try:
+                await query.edit_message_media(
+                    media=InputMediaPhoto(media=item.image_url, caption=caption, parse_mode=ParseMode.HTML),
+                    reply_markup=kb,
+                )
+                return
+            except BadRequest as exc:
+                if "message is not modified" in str(exc).lower():
+                    return
+                logger.debug("edit_message_media URL failed (%s); trying direct bytes.", exc)
+                img_bytes = await self._download_image_bytes(item.image_url)
+                if img_bytes is not None:
+                    try:
+                        await query.edit_message_media(
+                            media=InputMediaPhoto(media=img_bytes, caption=caption, parse_mode=ParseMode.HTML),
+                            reply_markup=kb,
+                        )
+                        return
+                    except TelegramError as upload_exc:
+                        logger.warning("edit_message_media upload failed: %s", upload_exc)
+            except TelegramError as exc:
+                logger.warning("edit_message_media failed: %s", exc)
+
+        await self._send_news_browser_card(context, chat_id, items, index=idx)
+
+    async def _send_extra_photos(
+        self,
+        context: ContextTypes.DEFAULT_TYPE,
+        chat_id: int,
+        item: NewsItem,
+    ) -> None:
+        if not item.extra_images:
+            await self._safe_send(context, chat_id, "No extra photos available for this story.")
+            return
+        urls = list(item.extra_images[:10])
+        media_group = [
+            InputMediaPhoto(
+                media=url,
+                caption=f"🖼️ <b>{esc(item.title)}</b> ({len(urls)} photos)" if idx == 0 else None,
+                parse_mode=ParseMode.HTML if idx == 0 else None,
+            )
+            for idx, url in enumerate(urls)
+        ]
+        try:
+            await context.bot.send_media_group(chat_id=chat_id, media=media_group)
+            return
+        except TelegramError as exc:
+            logger.debug("send_media_group URL failed (%s); trying direct upload.", exc)
+
+        uploaded: list[InputMediaPhoto] = []
+        for idx, url in enumerate(urls):
+            raw = await self._download_image_bytes(url)
+            if raw is None:
+                continue
+            uploaded.append(
+                InputMediaPhoto(
+                    media=raw,
+                    caption=f"🖼️ <b>{esc(item.title)}</b>" if not uploaded else None,
+                    parse_mode=ParseMode.HTML if not uploaded else None,
+                )
+            )
+        if uploaded:
+            try:
+                await context.bot.send_media_group(chat_id=chat_id, media=uploaded)
+                return
+            except TelegramError as exc:
+                logger.warning("send_media_group upload failed: %s", exc)
+        await self._safe_send(context, chat_id, "⚠️ Could not load extra photos right now.")
+
     # --- Background jobs ---
 
     async def job_poll_news(self, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -216,9 +403,16 @@ class FCMobileBot:
 
         # Cap burst size to avoid flooding if many articles drop at once
         for item in new_items[:5]:
-            text = format_news_alert(item)
+            caption = format_news_alert(item)
+            kb = news_alert_keyboard(item)
             for sub in subscribers:
-                await self._safe_send(context, sub.chat_id, text, disable_web_page_preview=False)
+                await self._safe_send_news_item(
+                    context,
+                    sub.chat_id,
+                    item,
+                    caption=caption,
+                    reply_markup=kb,
+                )
 
     async def job_poll_codes(self, context: ContextTypes.DEFAULT_TYPE) -> None:
         codes = await self.codes_fetcher.fetch_all()
@@ -348,29 +542,37 @@ class FCMobileBot:
         )
 
     async def cmd_news(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-        if not update.message:
+        if not update.effective_chat or not update.message:
             return
-        limit = 6
+        chat_id = update.effective_chat.id
+
         if context.args:
             try:
-                limit = max(1, min(12, int(context.args[0])))
+                count = max(1, min(5, int(context.args[0])))
             except ValueError:
-                pass
+                count = None
+            if count is not None:
+                items = await self._load_picture_news(limit=count)
+                if not items:
+                    await update.message.reply_text(
+                        format_news_digest([]),
+                        parse_mode=ParseMode.HTML,
+                        reply_markup=main_menu_keyboard(),
+                    )
+                    return
+                for idx, item in enumerate(items):
+                    caption = format_news_card_caption(item, index=idx, total=len(items))
+                    await self._safe_send_news_item(
+                        context,
+                        chat_id,
+                        item,
+                        caption=caption,
+                        reply_markup=news_alert_keyboard(item),
+                    )
+                return
 
-        items = self.storage.get_recent_news(limit=limit)
-        if not items:
-            fetched = await self.news_fetcher.fetch_all()
-            if fetched:
-                self.storage.record_news(fetched)
-                self.storage.set_meta("news_seeded", "1")
-                items = self.storage.get_recent_news(limit=limit)
-
-        await update.message.reply_text(
-            format_news_digest(items),
-            parse_mode=ParseMode.HTML,
-            disable_web_page_preview=True,
-            reply_markup=main_menu_keyboard(),
-        )
+        items = await self._load_picture_news(limit=10)
+        await self._send_news_browser_card(context, chat_id, items, index=0)
 
     async def cmd_codes(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         if not update.message:
@@ -423,12 +625,15 @@ class FCMobileBot:
                 reply_markup=redeem_keyboard(),
                 disable_web_page_preview=True,
             )
-        if new_news:
-            await update.message.reply_text(
-                format_news_digest(new_news[:5]),
-                parse_mode=ParseMode.HTML,
-                disable_web_page_preview=True,
-            )
+        if new_news and update.effective_chat:
+            for item in new_news[:3]:
+                await self._safe_send_news_item(
+                    context,
+                    update.effective_chat.id,
+                    item,
+                    caption=format_news_alert(item),
+                    reply_markup=news_alert_keyboard(item),
+                )
 
     async def cmd_reset(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         if not update.effective_chat or not update.message:
@@ -589,27 +794,71 @@ class FCMobileBot:
         data = query.data
 
         if data == "menu:home":
-            await query.edit_message_text(
+            if query.message and query.message.photo:
+                await self._safe_send(
+                    context,
+                    chat_id,
+                    format_welcome_message(),
+                    reply_markup=main_menu_keyboard(),
+                )
+            else:
+                await query.edit_message_text(
+                    format_welcome_message(),
+                    parse_mode=ParseMode.HTML,
+                    reply_markup=main_menu_keyboard(),
+                )
+            return
+
+        if data == "menu:home_new":
+            await self._safe_send(
+                context,
+                chat_id,
                 format_welcome_message(),
-                parse_mode=ParseMode.HTML,
                 reply_markup=main_menu_keyboard(),
             )
             return
 
         if data == "menu:news":
-            items = self.storage.get_recent_news(limit=6)
-            if not items:
-                fetched = await self.news_fetcher.fetch_all()
-                if fetched:
-                    self.storage.record_news(fetched)
-                    self.storage.set_meta("news_seeded", "1")
-                    items = self.storage.get_recent_news(limit=6)
-            await query.edit_message_text(
-                format_news_digest(items),
-                parse_mode=ParseMode.HTML,
-                disable_web_page_preview=True,
-                reply_markup=main_menu_keyboard(),
-            )
+            items = await self._load_picture_news(limit=10)
+            await self._send_news_browser_card(context, chat_id, items, index=0)
+            return
+
+        if data == "news:noop":
+            return
+
+        if data == "news:refresh":
+            items = await self._load_picture_news(limit=10, force_refresh=True)
+            await self._edit_news_browser_card(query, context, chat_id, items, index=0)
+            return
+
+        if data.startswith("news:page:"):
+            try:
+                target_idx = int(data.split(":", 2)[2])
+            except ValueError:
+                target_idx = 0
+            items = await self._load_picture_news(limit=10)
+            await self._edit_news_browser_card(query, context, chat_id, items, index=target_idx)
+            return
+
+        if data.startswith("news:full:"):
+            item_id = data.split(":", 2)[2]
+            item = self.storage.get_news_by_id(item_id)
+            if item is None:
+                await self._safe_send(context, chat_id, "⚠️ Story not found. Tap 🔄 Refresh to reload news.")
+                return
+            chunks = format_news_full_article(item)
+            for idx, chunk in enumerate(chunks):
+                kb = main_menu_keyboard() if idx == len(chunks) - 1 else None
+                await self._safe_send(context, chat_id, chunk, reply_markup=kb)
+            return
+
+        if data.startswith("news:photos:"):
+            item_id = data.split(":", 2)[2]
+            item = self.storage.get_news_by_id(item_id)
+            if item is None:
+                await self._safe_send(context, chat_id, "⚠️ Story not found. Tap 🔄 Refresh to reload news.")
+                return
+            await self._send_extra_photos(context, chat_id, item)
             return
 
         if data in {"menu:codes", "menu:refresh_codes"}:

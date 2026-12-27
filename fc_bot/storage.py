@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import sqlite3
 from datetime import datetime, timezone
 from pathlib import Path
@@ -46,6 +47,9 @@ class Storage:
                     source TEXT NOT NULL,
                     summary TEXT NOT NULL DEFAULT '',
                     published_at TEXT NOT NULL DEFAULT '',
+                    image_url TEXT NOT NULL DEFAULT '',
+                    body TEXT NOT NULL DEFAULT '',
+                    extra_images TEXT NOT NULL DEFAULT '[]',
                     fetched_at TEXT NOT NULL
                 );
 
@@ -74,6 +78,19 @@ class Storage:
                 );
                 """
             )
+            self._migrate_schema()
+
+    def _migrate_schema(self) -> None:
+        cols = {
+            row["name"]
+            for row in self._conn.execute("PRAGMA table_info(seen_news)").fetchall()
+        }
+        if "image_url" not in cols:
+            self._conn.execute("ALTER TABLE seen_news ADD COLUMN image_url TEXT NOT NULL DEFAULT ''")
+        if "body" not in cols:
+            self._conn.execute("ALTER TABLE seen_news ADD COLUMN body TEXT NOT NULL DEFAULT ''")
+        if "extra_images" not in cols:
+            self._conn.execute("ALTER TABLE seen_news ADD COLUMN extra_images TEXT NOT NULL DEFAULT '[]'")
 
     # --- Bot metadata ---
 
@@ -201,17 +218,39 @@ class Storage:
 
     # --- News ---
 
+    @staticmethod
+    def _row_to_news_item(row: sqlite3.Row) -> NewsItem:
+        raw_extra = row["extra_images"] or "[]"
+        try:
+            parsed_extra = json.loads(raw_extra)
+            extra_images = tuple(str(u) for u in parsed_extra if isinstance(u, str) and u)
+        except (json.JSONDecodeError, TypeError):
+            extra_images = ()
+        return NewsItem(
+            item_id=row["item_id"],
+            title=row["title"],
+            url=row["url"],
+            category=row["category"],
+            source=row["source"],
+            summary=row["summary"],
+            published_at=row["published_at"],
+            image_url=row["image_url"],
+            body=row["body"],
+            extra_images=extra_images,
+        )
+
     def record_news(self, items: Iterable[NewsItem]) -> list[NewsItem]:
-        """Insert news items and return only the ones not previously seen."""
+        """Insert news items, backfill missing media/content on existing rows, and return newly seen items."""
         now = _utc_now_iso()
         new_items: list[NewsItem] = []
         with self._conn:
             for item in items:
+                extra_json = json.dumps(list(item.extra_images))
                 cur = self._conn.execute(
                     """
                     INSERT OR IGNORE INTO seen_news
-                    (item_id, title, url, category, source, summary, published_at, fetched_at)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    (item_id, title, url, category, source, summary, published_at, image_url, body, extra_images, fetched_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         item.item_id,
@@ -221,35 +260,85 @@ class Storage:
                         item.source,
                         item.summary,
                         item.published_at,
+                        item.image_url,
+                        item.body,
+                        extra_json,
                         now,
                     ),
                 )
                 if cur.rowcount > 0:
                     new_items.append(item)
+                else:
+                    existing = self._conn.execute(
+                        """
+                        SELECT summary, published_at, image_url, body, extra_images
+                        FROM seen_news WHERE item_id = ?
+                        """,
+                        (item.item_id,),
+                    ).fetchone()
+                    if existing is not None:
+                        new_summary = item.summary if (item.summary and not existing["summary"]) else existing["summary"]
+                        new_pub = (
+                            item.published_at
+                            if (item.published_at and not existing["published_at"])
+                            else existing["published_at"]
+                        )
+                        new_img = (
+                            item.image_url
+                            if (item.image_url and not existing["image_url"])
+                            else existing["image_url"]
+                        )
+                        new_body = item.body if (item.body and not existing["body"]) else existing["body"]
+                        new_extra = (
+                            extra_json
+                            if (item.extra_images and (not existing["extra_images"] or existing["extra_images"] == "[]"))
+                            else existing["extra_images"]
+                        )
+                        if (
+                            new_summary != existing["summary"]
+                            or new_pub != existing["published_at"]
+                            or new_img != existing["image_url"]
+                            or new_body != existing["body"]
+                            or new_extra != existing["extra_images"]
+                        ):
+                            self._conn.execute(
+                                """
+                                UPDATE seen_news
+                                SET summary = ?, published_at = ?, image_url = ?, body = ?, extra_images = ?
+                                WHERE item_id = ?
+                                """,
+                                (new_summary, new_pub, new_img, new_body, new_extra, item.item_id),
+                            )
         return new_items
 
-    def get_recent_news(self, limit: int = 8) -> list[NewsItem]:
+    def get_recent_news(self, limit: int = 8, *, with_image_only: bool = False) -> list[NewsItem]:
+        where = "WHERE image_url != ''" if with_image_only else ""
         rows = self._conn.execute(
-            """
-            SELECT item_id, title, url, category, source, summary, published_at
+            f"""
+            SELECT item_id, title, url, category, source, summary, published_at, image_url, body, extra_images
             FROM seen_news
-            ORDER BY fetched_at DESC, rowid DESC
+            {where}
+            ORDER BY
+                CASE WHEN image_url != '' THEN 0 ELSE 1 END ASC,
+                published_at DESC,
+                fetched_at DESC,
+                rowid ASC
             LIMIT ?
             """,
             (limit,),
         ).fetchall()
-        return [
-            NewsItem(
-                item_id=r["item_id"],
-                title=r["title"],
-                url=r["url"],
-                category=r["category"],
-                source=r["source"],
-                summary=r["summary"],
-                published_at=r["published_at"],
-            )
-            for r in rows
-        ]
+        return [self._row_to_news_item(r) for r in rows]
+
+    def get_news_by_id(self, item_id: str) -> NewsItem | None:
+        row = self._conn.execute(
+            """
+            SELECT item_id, title, url, category, source, summary, published_at, image_url, body, extra_images
+            FROM seen_news
+            WHERE item_id = ?
+            """,
+            (item_id,),
+        ).fetchone()
+        return self._row_to_news_item(row) if row else None
 
     # --- Redeem codes ---
 

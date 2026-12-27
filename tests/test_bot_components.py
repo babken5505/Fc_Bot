@@ -9,8 +9,20 @@ import pytest
 from fc_bot.bot import FCMobileBot
 from fc_bot.config import Settings
 from fc_bot.fetchers.codes_fetcher import is_valid_code_token, parse_redeem_codes_html
-from fc_bot.fetchers.news_fetcher import parse_ea_news_html, parse_rss_feed
-from fc_bot.formatting import format_codes_list, format_news_alert, format_reset_status
+from fc_bot.fetchers.news_fetcher import (
+    normalize_date_str,
+    normalize_image_url,
+    parse_article_html,
+    parse_ea_news_html,
+    parse_rss_feed,
+)
+from fc_bot.formatting import (
+    format_codes_list,
+    format_news_alert,
+    format_news_card_caption,
+    format_news_full_article,
+    format_reset_status,
+)
 from fc_bot.health import HealthServer
 from fc_bot.models import NewsItem, RedeemCode
 from fc_bot.schedule_utils import (
@@ -35,7 +47,7 @@ def test_storage_subscribers_news_codes_and_events(tmp_path):
         assert len(db.list_subscribers(news_only=True)) == 1
         assert len(db.list_subscribers(codes_only=True)) == 0
 
-        # News deduplication
+        # News deduplication + backfill of missing picture/body fields
         item = NewsItem(
             item_id="abc123",
             title="FC Mobile Gameplay Update Pitch Notes",
@@ -45,7 +57,25 @@ def test_storage_subscribers_news_codes_and_events(tmp_path):
         )
         assert len(db.record_news([item])) == 1
         assert len(db.record_news([item])) == 0
-        assert db.get_recent_news()[0].title == item.title
+        enriched = NewsItem(
+            item_id="abc123",
+            title="FC Mobile Gameplay Update Pitch Notes",
+            url="https://www.ea.com/games/ea-sports-fc/fc-mobile/news/gameplay-update",
+            category="Patch Notes",
+            source="EA Official",
+            summary="Passing & shooting tuning.",
+            published_at="2026-12-20",
+            image_url="https://drop-assets.ea.com/images/test/banner.jpg",
+            body="Full pitch notes content inside Telegram.",
+            extra_images=("https://drop-assets.ea.com/images/test/shot1.jpg",),
+        )
+        assert len(db.record_news([enriched])) == 0
+        stored = db.get_news_by_id("abc123")
+        assert stored is not None
+        assert stored.image_url == enriched.image_url
+        assert stored.body == enriched.body
+        assert stored.extra_images == enriched.extra_images
+        assert db.get_recent_news(with_image_only=True)[0].title == item.title
 
         # Redeem code tracking
         code1 = RedeemCode(code="winterbreak", reward="Draft Voucher", source="Pocket Gamer")
@@ -83,6 +113,8 @@ def test_parse_ea_news_html_extracts_components_and_links():
         ></ea-tile>
         <article>
           <a href="/games/ea-sports-fc/fc-mobile/news/winter-wonders-event">
+            <img src="https://drop-assets.ea.com/images/abc/winter.jpg?im=AspectCrop=(16,9)" />
+            <span>December 17, 2026</span>
             <h3>Winter Wonders Live Event Guide</h3>
           </a>
           <p>Earn 120 OVR players and shards.</p>
@@ -97,6 +129,45 @@ def test_parse_ea_news_html_extracts_components_and_links():
     assert items[0].url == "https://www.ea.com/games/ea-sports-fc/fc-mobile/news/pitch-notes-gameplay"
     assert items[1].category == "Live Event"
     assert items[1].title == "Winter Wonders Live Event Guide"
+    assert items[1].image_url == "https://drop-assets.ea.com/images/abc/winter.jpg"
+    assert items[1].published_at == "2026-12-17"
+
+
+def test_parse_article_html_extracts_images_and_clean_body():
+    article_html = """
+    <html>
+      <head>
+        <meta property="og:title" content="Winter Wonders Guide" />
+        <meta property="og:description" content="Celebrate Winter Wonders with a free 120 OVR player." />
+        <meta property="og:image" content="https://drop-assets.ea.com/images/1/hero.jpg?im=AspectCrop=(16,9)" />
+        <meta property="article:published_time" content="2026-12-17T20:00:00.000Z" />
+      </head>
+      <body>
+        <nav><p>Download on the App Store</p></nav>
+        <main>
+          <img src="https://drop-assets.ea.com/images/1/hero.jpg?im=AspectCrop=(16,9)" />
+          <h2>Event Rewards</h2>
+          <p>Log in daily to claim guaranteed holiday gifts from the Winter Wonders Calendar.</p>
+          <ul>
+            <li>Earn Gems, Star Shards, and Rank Up Points every day.</li>
+          </ul>
+          <img src="https://drop-assets.ea.com/images/2/screenshot1.jpg" />
+          <img src="https://drop-assets.ea.com/images/3/nav-logo.png" />
+          <p>Review our Privacy &amp; Cookie Policy for details.</p>
+        </main>
+      </body>
+    </html>
+    """
+    parsed = parse_article_html(article_html)
+    assert parsed["image_url"] == "https://drop-assets.ea.com/images/1/hero.jpg"
+    assert parsed["published_at"] == "2026-12-17"
+    assert "free 120 OVR player" in parsed["summary"]
+    assert "## Event Rewards" in parsed["body"]
+    assert "• Earn Gems, Star Shards" in parsed["body"]
+    assert "Privacy & Cookie Policy" not in parsed["body"]
+    assert parsed["extra_images"] == ("https://drop-assets.ea.com/images/2/screenshot1.jpg",)
+    assert normalize_date_str("December 5, 2026") == "2026-12-05"
+    assert normalize_image_url("https://drop-assets.ea.com/images/a/b.png?im=1") == "https://drop-assets.ea.com/images/a/b.png"
 
 
 def test_parse_rss_feed_filters_and_classifies():
@@ -202,10 +273,24 @@ def test_formatting_escapes_html_and_builds_messages():
         category="Live Event",
         source="EA Official",
         summary="Claim <b>free</b> packs",
+        published_at="2026-12-27",
+        image_url="https://drop-assets.ea.com/images/1/toty.jpg",
+        body="## Highlights\n\n" + ("Vote for your favorite Team of the Year players. " * 25),
     )
     alert = format_news_alert(item)
     assert "TOTY &lt;2027&gt; &amp; More" in alert
     assert "&lt;b&gt;free&lt;/b&gt;" in alert
+    assert "https://www.ea.com" not in alert
+    assert len(alert) <= 1024
+
+    caption = format_news_card_caption(item, index=0, total=5)
+    assert "1/5" in caption
+    assert len(caption) <= 1024
+
+    chunks = format_news_full_article(item)
+    assert len(chunks) >= 1
+    assert "<b>▸ Highlights</b>" in chunks[0]
+    assert "https://www.ea.com" not in chunks[0]
 
     codes_msg = format_codes_list([RedeemCode("WINTERBREAK", "Draft Voucher", "Pocket Gamer")])
     assert "<code>WINTERBREAK</code>" in codes_msg
@@ -229,11 +314,30 @@ async def test_bot_polling_jobs_seed_then_push(tmp_path):
     storage.upsert_subscriber(999)
 
     sample_news_1 = [
-        NewsItem("id1", "Old News", "https://www.ea.com/games/ea-sports-fc/fc-mobile/news/old", "Official News", "EA Official")
+        NewsItem(
+            "id1",
+            "Old News",
+            "https://www.ea.com/games/ea-sports-fc/fc-mobile/news/old",
+            "Official News",
+            "EA Official",
+            image_url="https://drop-assets.ea.com/images/1/old.jpg",
+            summary="Old summary",
+            body="Old full body text.",
+        )
     ]
     sample_news_2 = [
         *sample_news_1,
-        NewsItem("id2", "New Patch Notes", "https://www.ea.com/games/ea-sports-fc/fc-mobile/news/new", "Patch Notes", "EA Official"),
+        NewsItem(
+            "id2",
+            "New Patch Notes",
+            "https://www.ea.com/games/ea-sports-fc/fc-mobile/news/new",
+            "Patch Notes",
+            "EA Official",
+            image_url="https://drop-assets.ea.com/images/2/new.jpg",
+            summary="Passing & dribbling balance update.",
+            body="## Gameplay\n\nDetailed gameplay tuning notes.",
+            extra_images=("https://drop-assets.ea.com/images/2/extra1.jpg",),
+        ),
     ]
     sample_codes_1 = [RedeemCode("FIRSTCODE", "100 Gems", "Test")]
     sample_codes_2 = [*sample_codes_1, RedeemCode("SECONDCODE", "300 Shards", "Test")]
@@ -247,22 +351,51 @@ async def test_bot_polling_jobs_seed_then_push(tmp_path):
         news_fetcher=fake_news_fetcher,
         codes_fetcher=fake_codes_fetcher,
     )
-    fake_context = SimpleNamespace(bot=SimpleNamespace(send_message=AsyncMock()))
+    fake_context = SimpleNamespace(
+        bot=SimpleNamespace(
+            send_message=AsyncMock(),
+            send_photo=AsyncMock(),
+            send_media_group=AsyncMock(),
+        )
+    )
 
     try:
         # First poll seeds without spamming
         await bot.job_poll_news(fake_context)
         await bot.job_poll_codes(fake_context)
         assert fake_context.bot.send_message.call_count == 0
+        assert fake_context.bot.send_photo.call_count == 0
 
-        # Second poll pushes only newly discovered news & code
+        # Second poll pushes newly discovered picture news via send_photo & code via send_message
         await bot.job_poll_news(fake_context)
         await bot.job_poll_codes(fake_context)
-        assert fake_context.bot.send_message.call_count == 2
-        first_sent = fake_context.bot.send_message.call_args_list[0].kwargs["text"]
-        second_sent = fake_context.bot.send_message.call_args_list[1].kwargs["text"]
-        assert "New Patch Notes" in first_sent
-        assert "SECONDCODE" in second_sent
+        assert fake_context.bot.send_photo.call_count == 1
+        assert fake_context.bot.send_message.call_count == 1
+        photo_call = fake_context.bot.send_photo.call_args_list[0].kwargs
+        assert photo_call["photo"] == "https://drop-assets.ea.com/images/2/new.jpg"
+        assert "New Patch Notes" in photo_call["caption"]
+        assert "https://www.ea.com" not in photo_call["caption"]
+        code_sent = fake_context.bot.send_message.call_args_list[0].kwargs["text"]
+        assert "SECONDCODE" in code_sent
+
+        # Test in-Telegram full story reader & extra photos callbacks
+        query_full = SimpleNamespace(
+            data="news:full:id2",
+            answer=AsyncMock(),
+            message=SimpleNamespace(photo=[object()]),
+        )
+        upd_full = SimpleNamespace(callback_query=query_full, effective_chat=SimpleNamespace(id=999))
+        await bot.on_callback(upd_full, fake_context)
+        assert "Detailed gameplay tuning notes." in fake_context.bot.send_message.call_args_list[-1].kwargs["text"]
+
+        query_photos = SimpleNamespace(
+            data="news:photos:id2",
+            answer=AsyncMock(),
+            message=SimpleNamespace(photo=[object()]),
+        )
+        upd_photos = SimpleNamespace(callback_query=query_photos, effective_chat=SimpleNamespace(id=999))
+        await bot.on_callback(upd_photos, fake_context)
+        assert fake_context.bot.send_media_group.call_count == 1
     finally:
         storage.close()
 
