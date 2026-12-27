@@ -1,0 +1,699 @@
+from __future__ import annotations
+
+import logging
+from datetime import datetime, time, timedelta, timezone
+
+from telegram import BotCommand, Update
+from telegram.constants import ParseMode
+from telegram.error import Forbidden, TelegramError
+from telegram.ext import (
+    Application,
+    CallbackQueryHandler,
+    CommandHandler,
+    ContextTypes,
+)
+
+from fc_bot.config import Settings
+from fc_bot.fetchers import CodesFetcher, NewsFetcher
+from fc_bot.health import HealthServer
+from fc_bot.formatting import (
+    esc,
+    format_codes_list,
+    format_events_list,
+    format_help_message,
+    format_new_codes_alert,
+    format_news_alert,
+    format_news_digest,
+    format_reset_status,
+    format_welcome_message,
+    main_menu_keyboard,
+    redeem_keyboard,
+    settings_keyboard,
+)
+from fc_bot.models import RedeemCode
+from fc_bot.schedule_utils import WEEKDAY_NAMES, format_timedelta, parse_event_time_utc
+from fc_bot.storage import Storage
+
+logger = logging.getLogger(__name__)
+
+
+class FCMobileBot:
+    """Telegram bot delivering EA Sports FC Mobile news, redeem codes, and reset/event reminders."""
+
+    def __init__(
+        self,
+        settings: Settings,
+        storage: Storage | None = None,
+        news_fetcher: NewsFetcher | None = None,
+        codes_fetcher: CodesFetcher | None = None,
+    ) -> None:
+        self.settings = settings
+        self.storage = storage or Storage(settings.db_path)
+        self.news_fetcher = news_fetcher or NewsFetcher(extra_rss_feeds=settings.extra_rss_feeds)
+        self.codes_fetcher = codes_fetcher or CodesFetcher()
+        self._health_server: HealthServer | None = None
+
+        if settings.default_chat_id is not None:
+            self.storage.upsert_subscriber(settings.default_chat_id)
+
+    def build_application(self) -> Application:
+        app = (
+            Application.builder()
+            .token(self.settings.telegram_bot_token)
+            .post_init(self._post_init)
+            .post_shutdown(self._post_shutdown)
+            .build()
+        )
+
+        # Command handlers
+        app.add_handler(CommandHandler("start", self.cmd_start))
+        app.add_handler(CommandHandler("help", self.cmd_help))
+        app.add_handler(CommandHandler("news", self.cmd_news))
+        app.add_handler(CommandHandler("codes", self.cmd_codes))
+        app.add_handler(CommandHandler("refresh", self.cmd_refresh))
+        app.add_handler(CommandHandler("reset", self.cmd_reset))
+        app.add_handler(CommandHandler("events", self.cmd_events))
+        app.add_handler(CommandHandler("addevent", self.cmd_addevent))
+        app.add_handler(CommandHandler("delevent", self.cmd_delevent))
+        app.add_handler(CommandHandler("addcode", self.cmd_addcode))
+        app.add_handler(CommandHandler("expirecode", self.cmd_expirecode))
+        app.add_handler(CommandHandler("settings", self.cmd_settings))
+        app.add_handler(CommandHandler("id", self.cmd_id))
+        app.add_handler(CommandHandler("stop", self.cmd_stop))
+
+        # Inline button callbacks
+        app.add_handler(CallbackQueryHandler(self.on_callback))
+
+        # Scheduled background jobs
+        self._schedule_jobs(app)
+        return app
+
+    async def _post_init(self, app: Application) -> None:
+        if self.settings.health_port is not None:
+            self._health_server = HealthServer(port=self.settings.health_port)
+            await self._health_server.start()
+
+        await app.bot.set_my_commands(
+            [
+                BotCommand("start", "Subscribe & open main menu"),
+                BotCommand("news", "Latest FC Mobile news, patch notes & events"),
+                BotCommand("codes", "Active FC Mobile redeem codes"),
+                BotCommand("reset", "Daily & weekly reset countdown timers"),
+                BotCommand("events", "View tracked event countdowns"),
+                BotCommand("addevent", "Track an event (Name | 3d 5h)"),
+                BotCommand("addcode", "Save a new redeem code"),
+                BotCommand("refresh", "Check all sources for updates right now"),
+                BotCommand("settings", "Customize push alert preferences"),
+                BotCommand("id", "Show your Telegram Chat ID (for cloud setup)"),
+                BotCommand("help", "Show all commands"),
+                BotCommand("stop", "Unsubscribe from push alerts"),
+            ]
+        )
+        logger.info("Bot commands registered with Telegram.")
+
+    async def _post_shutdown(self, app: Application) -> None:
+        if self._health_server is not None:
+            await self._health_server.stop()
+            self._health_server = None
+
+    def _schedule_jobs(self, app: Application) -> None:
+        jq = app.job_queue
+        if jq is None:
+            logger.warning("JobQueue is unavailable; automatic alerts will not run.")
+            return
+
+        # Poll news every POLL_INTERVAL_MINUTES (first run after 5s)
+        jq.run_repeating(
+            self.job_poll_news,
+            interval=self.settings.poll_interval_minutes * 60,
+            first=5,
+            name="poll_news",
+        )
+
+        # Poll redeem codes every CODE_POLL_INTERVAL_MINUTES (first run after 10s)
+        jq.run_repeating(
+            self.job_poll_codes,
+            interval=self.settings.code_poll_interval_minutes * 60,
+            first=10,
+            name="poll_codes",
+        )
+
+        # Check custom event countdown thresholds every minute
+        jq.run_repeating(
+            self.job_check_events,
+            interval=60,
+            first=20,
+            name="check_events",
+        )
+
+        # Daily / Weekly Reset alert at exact UTC reset time
+        reset_time = time(
+            hour=self.settings.reset_utc_hour,
+            minute=self.settings.reset_utc_minute,
+            tzinfo=timezone.utc,
+        )
+        jq.run_daily(self.job_reset_now, time=reset_time, name="daily_reset_now")
+
+        # Heads-up reminder before reset (if configured > 0)
+        if self.settings.reset_reminder_before_minutes > 0:
+            dummy_dt = datetime(
+                2026, 1, 1, self.settings.reset_utc_hour, self.settings.reset_utc_minute, tzinfo=timezone.utc
+            ) - timedelta(minutes=self.settings.reset_reminder_before_minutes)
+            pre_reset_time = time(hour=dummy_dt.hour, minute=dummy_dt.minute, tzinfo=timezone.utc)
+            jq.run_daily(self.job_pre_reset_reminder, time=pre_reset_time, name="pre_reset_reminder")
+
+        logger.info(
+            "Scheduled jobs: news every %dm, codes every %dm, daily reset at %02d:%02d UTC",
+            self.settings.poll_interval_minutes,
+            self.settings.code_poll_interval_minutes,
+            self.settings.reset_utc_hour,
+            self.settings.reset_utc_minute,
+        )
+
+    # --- Safe broadcast helper ---
+
+    async def _safe_send(
+        self,
+        context: ContextTypes.DEFAULT_TYPE,
+        chat_id: int,
+        text: str,
+        *,
+        reply_markup=None,
+        disable_web_page_preview: bool = True,
+    ) -> None:
+        try:
+            await context.bot.send_message(
+                chat_id=chat_id,
+                text=text,
+                parse_mode=ParseMode.HTML,
+                reply_markup=reply_markup,
+                disable_web_page_preview=disable_web_page_preview,
+            )
+        except Forbidden:
+            logger.info("Chat %s blocked the bot; removing subscriber.", chat_id)
+            self.storage.remove_subscriber(chat_id)
+        except TelegramError as exc:
+            logger.warning("Failed to send message to chat %s: %s", chat_id, exc)
+
+    # --- Background jobs ---
+
+    async def job_poll_news(self, context: ContextTypes.DEFAULT_TYPE) -> None:
+        items = await self.news_fetcher.fetch_all()
+        if not items:
+            return
+        new_items = self.storage.record_news(items)
+        seeded = self.storage.get_meta("news_seeded") == "1"
+        if not seeded:
+            self.storage.set_meta("news_seeded", "1")
+            logger.info("Initial news seed stored %d items (no push alerts sent).", len(new_items))
+            return
+        if not new_items:
+            return
+
+        subscribers = self.storage.list_subscribers(news_only=True)
+        if not subscribers:
+            return
+
+        # Cap burst size to avoid flooding if many articles drop at once
+        for item in new_items[:5]:
+            text = format_news_alert(item)
+            for sub in subscribers:
+                await self._safe_send(context, sub.chat_id, text, disable_web_page_preview=False)
+
+    async def job_poll_codes(self, context: ContextTypes.DEFAULT_TYPE) -> None:
+        codes = await self.codes_fetcher.fetch_all()
+        if not codes:
+            return
+        new_codes = self.storage.record_codes(codes)
+        seeded = self.storage.get_meta("codes_seeded") == "1"
+        if not seeded:
+            self.storage.set_meta("codes_seeded", "1")
+            logger.info("Initial redeem codes seed stored %d active codes.", len(new_codes))
+            return
+        if not new_codes:
+            return
+
+        subscribers = self.storage.list_subscribers(codes_only=True)
+        if not subscribers:
+            return
+
+        text = format_new_codes_alert(new_codes)
+        kb = redeem_keyboard()
+        for sub in subscribers:
+            await self._safe_send(context, sub.chat_id, text, reply_markup=kb)
+
+    async def job_pre_reset_reminder(self, context: ContextTypes.DEFAULT_TYPE) -> None:
+        now = datetime.now(timezone.utc)
+        mins = self.settings.reset_reminder_before_minutes
+        target_reset = now + timedelta(minutes=mins)
+        is_weekly = target_reset.weekday() == self.settings.weekly_reset_weekday
+        subscribers = self.storage.list_subscribers(resets_only=True)
+        if not subscribers:
+            return
+
+        if is_weekly:
+            text = (
+                f"⏳ <b>FC Mobile WEEKLY Reset in {mins} minutes!</b>\n\n"
+                "Finish your Daily &amp; Weekly Quests, League points, and any expiring event milestones before "
+                f"<b>{self.settings.reset_utc_hour:02d}:{self.settings.reset_utc_minute:02d} UTC</b>!"
+            )
+        else:
+            text = (
+                f"⏳ <b>FC Mobile Daily Reset in {mins} minutes!</b>\n\n"
+                "Last chance to claim daily login rewards, quests, and free packs before "
+                f"<b>{self.settings.reset_utc_hour:02d}:{self.settings.reset_utc_minute:02d} UTC</b>!"
+            )
+
+        for sub in subscribers:
+            await self._safe_send(context, sub.chat_id, text)
+
+    async def job_reset_now(self, context: ContextTypes.DEFAULT_TYPE) -> None:
+        now = datetime.now(timezone.utc)
+        is_weekly = now.weekday() == self.settings.weekly_reset_weekday
+        subscribers = self.storage.list_subscribers(resets_only=True)
+        if not subscribers:
+            return
+
+        if is_weekly:
+            weekday = WEEKDAY_NAMES[self.settings.weekly_reset_weekday]
+            text = (
+                f"🔥 <b>FC Mobile {weekday} WEEKLY Reset is LIVE!</b>\n\n"
+                "• New weekly events / chapters / store offers may be live\n"
+                "• Daily &amp; Weekly Quests have refreshed\n"
+                "• Check /news and /codes for any fresh drops!"
+            )
+        else:
+            text = (
+                "🌅 <b>FC Mobile Daily Reset is LIVE!</b>\n\n"
+                "Daily quests, login rewards, and daily skill games have refreshed."
+            )
+
+        for sub in subscribers:
+            await self._safe_send(context, sub.chat_id, text, reply_markup=main_menu_keyboard())
+
+    async def job_check_events(self, context: ContextTypes.DEFAULT_TYPE) -> None:
+        now = datetime.now(timezone.utc)
+        events = self.storage.list_events(include_ended=False)
+        for ev in events:
+            sub = self.storage.get_subscriber(ev.chat_id)
+            if sub is not None and not sub.resets_enabled:
+                continue
+
+            remaining = ev.ends_at_utc - now
+            rem_secs = remaining.total_seconds()
+
+            if rem_secs <= 0 and not ev.notified_end:
+                self.storage.mark_event_notified(ev.event_id, notified_end=True)
+                await self._safe_send(
+                    context,
+                    ev.chat_id,
+                    f"🏁 <b>Event Ended: {esc(ev.name)}</b>\nThe tracked event countdown has finished.",
+                )
+            elif 0 < rem_secs <= 3600 and not ev.notified_1h:
+                self.storage.mark_event_notified(ev.event_id, notified_1h=True, notified_24h=True)
+                await self._safe_send(
+                    context,
+                    ev.chat_id,
+                    f"🚨 <b>1 Hour Left — {esc(ev.name)}!</b>\n"
+                    f"Ends in <b>{format_timedelta(remaining)}</b>. Spend remaining tokens/shards now!",
+                )
+            elif 3600 < rem_secs <= 86400 and not ev.notified_24h:
+                self.storage.mark_event_notified(ev.event_id, notified_24h=True)
+                await self._safe_send(
+                    context,
+                    ev.chat_id,
+                    f"⏰ <b>24 Hours Left — {esc(ev.name)}</b>\n"
+                    f"Ends in <b>{format_timedelta(remaining)}</b> ({ev.ends_at_utc.strftime('%Y-%m-%d %H:%M UTC')}).",
+                )
+
+    # --- Command handlers ---
+
+    async def cmd_start(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        if not update.effective_chat or not update.message:
+            return
+        self.storage.upsert_subscriber(update.effective_chat.id)
+        await update.message.reply_text(
+            format_welcome_message(),
+            parse_mode=ParseMode.HTML,
+            reply_markup=main_menu_keyboard(),
+        )
+
+    async def cmd_help(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        if not update.message:
+            return
+        await update.message.reply_text(
+            format_help_message(),
+            parse_mode=ParseMode.HTML,
+            reply_markup=main_menu_keyboard(),
+        )
+
+    async def cmd_news(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        if not update.message:
+            return
+        limit = 6
+        if context.args:
+            try:
+                limit = max(1, min(12, int(context.args[0])))
+            except ValueError:
+                pass
+
+        items = self.storage.get_recent_news(limit=limit)
+        if not items:
+            fetched = await self.news_fetcher.fetch_all()
+            if fetched:
+                self.storage.record_news(fetched)
+                self.storage.set_meta("news_seeded", "1")
+                items = self.storage.get_recent_news(limit=limit)
+
+        await update.message.reply_text(
+            format_news_digest(items),
+            parse_mode=ParseMode.HTML,
+            disable_web_page_preview=True,
+            reply_markup=main_menu_keyboard(),
+        )
+
+    async def cmd_codes(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        if not update.message:
+            return
+        codes = self.storage.get_active_codes()
+        if not codes:
+            fetched = await self.codes_fetcher.fetch_all()
+            if fetched:
+                self.storage.record_codes(fetched)
+                self.storage.set_meta("codes_seeded", "1")
+                codes = self.storage.get_active_codes()
+
+        await update.message.reply_text(
+            format_codes_list(codes),
+            parse_mode=ParseMode.HTML,
+            disable_web_page_preview=True,
+            reply_markup=redeem_keyboard(),
+        )
+
+    async def cmd_refresh(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        if not update.message:
+            return
+        status_msg = await update.message.reply_text("🔄 Checking EA Official News &amp; Redeem Code trackers...", parse_mode=ParseMode.HTML)
+
+        fetched_news = await self.news_fetcher.fetch_all()
+        new_news = self.storage.record_news(fetched_news)
+        if fetched_news:
+            self.storage.set_meta("news_seeded", "1")
+
+        fetched_codes = await self.codes_fetcher.fetch_all()
+        new_codes = self.storage.record_codes(fetched_codes)
+        if fetched_codes:
+            self.storage.set_meta("codes_seeded", "1")
+
+        summary_lines = [
+            "✅ <b>Refresh Complete!</b>",
+            f"• News checked: <b>{len(fetched_news)}</b> found ({len(new_news)} new)",
+            f"• Redeem codes checked: <b>{len(fetched_codes)}</b> active ({len(new_codes)} new)",
+        ]
+        await status_msg.edit_text(
+            "\n".join(summary_lines),
+            parse_mode=ParseMode.HTML,
+            reply_markup=main_menu_keyboard(),
+        )
+
+        if new_codes:
+            await update.message.reply_text(
+                format_new_codes_alert(new_codes),
+                parse_mode=ParseMode.HTML,
+                reply_markup=redeem_keyboard(),
+                disable_web_page_preview=True,
+            )
+        if new_news:
+            await update.message.reply_text(
+                format_news_digest(new_news[:5]),
+                parse_mode=ParseMode.HTML,
+                disable_web_page_preview=True,
+            )
+
+    async def cmd_reset(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        if not update.effective_chat or not update.message:
+            return
+        events = self.storage.list_events(chat_id=update.effective_chat.id)
+        text = format_reset_status(
+            reset_hour=self.settings.reset_utc_hour,
+            reset_minute=self.settings.reset_utc_minute,
+            weekly_weekday=self.settings.weekly_reset_weekday,
+            events=events,
+        )
+        await update.message.reply_text(text, parse_mode=ParseMode.HTML, reply_markup=main_menu_keyboard())
+
+    async def cmd_events(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        if not update.effective_chat or not update.message:
+            return
+        events = self.storage.list_events(chat_id=update.effective_chat.id)
+        await update.message.reply_text(
+            format_events_list(events),
+            parse_mode=ParseMode.HTML,
+            reply_markup=main_menu_keyboard(),
+        )
+
+    async def cmd_addevent(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        if not update.effective_chat or not update.message:
+            return
+        self.storage.upsert_subscriber(update.effective_chat.id)
+        raw = " ".join(context.args).strip()
+        if "|" not in raw:
+            await update.message.reply_text(
+                "Usage:\n"
+                "<code>/addevent Winter Wonders | 7d</code>\n"
+                "or\n"
+                "<code>/addevent TOTY Event | 2027-01-15 01:00</code> (UTC)",
+                parse_mode=ParseMode.HTML,
+            )
+            return
+
+        name_part, time_part = [p.strip() for p in raw.split("|", 1)]
+        if not name_part or not time_part:
+            await update.message.reply_text("Please provide both an event name and an end time separated by `|`.")
+            return
+
+        try:
+            ends_at = parse_event_time_utc(time_part)
+        except ValueError as exc:
+            await update.message.reply_text(f"❌ {esc(str(exc))}", parse_mode=ParseMode.HTML)
+            return
+
+        now = datetime.now(timezone.utc)
+        if ends_at <= now:
+            await update.message.reply_text("❌ That time is already in the past. Please enter a future time.")
+            return
+
+        ev = self.storage.add_event(update.effective_chat.id, name_part, ends_at)
+        await update.message.reply_text(
+            f"✅ <b>Tracking Event #{ev.event_id}: {esc(ev.name)}</b>\n"
+            f"⏳ Ends in <b>{format_timedelta(ev.ends_at_utc - now)}</b> ({ev.ends_at_utc.strftime('%Y-%m-%d %H:%M UTC')})\n"
+            "I'll remind you at <b>24h left</b>, <b>1h left</b>, and when it ends!",
+            parse_mode=ParseMode.HTML,
+        )
+
+    async def cmd_delevent(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        if not update.effective_chat or not update.message:
+            return
+        if not context.args:
+            await update.message.reply_text("Usage: <code>/delevent ID</code>", parse_mode=ParseMode.HTML)
+            return
+        try:
+            event_id = int(context.args[0].lstrip("#"))
+        except ValueError:
+            await update.message.reply_text("❌ Event ID must be a number (e.g. <code>/delevent 1</code>).", parse_mode=ParseMode.HTML)
+            return
+
+        removed = self.storage.delete_event(update.effective_chat.id, event_id)
+        if removed:
+            await update.message.reply_text(f"🗑️ Removed event #{event_id}.")
+        else:
+            await update.message.reply_text(f"❌ Event #{event_id} not found.")
+
+    async def cmd_addcode(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        if not update.message:
+            return
+        if not context.args:
+            await update.message.reply_text(
+                "Usage: <code>/addcode CODE Reward description</code>\n"
+                "Example: <code>/addcode WINTERBREAK Draft Voucher</code>",
+                parse_mode=ParseMode.HTML,
+            )
+            return
+        code = context.args[0].strip().upper()
+        reward = " ".join(context.args[1:]).strip() or "In-game Reward"
+        new_codes = self.storage.record_codes([RedeemCode(code=code, reward=reward, source="Manual")])
+        if new_codes:
+            await update.message.reply_text(
+                f"✅ Saved redeem code <code>{esc(code)}</code> — {esc(reward)}",
+                parse_mode=ParseMode.HTML,
+                reply_markup=redeem_keyboard(),
+            )
+        else:
+            self.storage.mark_code_status(code, "active")
+            await update.message.reply_text(
+                f"🔄 Updated redeem code <code>{esc(code)}</code> — {esc(reward)}",
+                parse_mode=ParseMode.HTML,
+            )
+
+    async def cmd_expirecode(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        if not update.message:
+            return
+        if not context.args:
+            await update.message.reply_text("Usage: <code>/expirecode CODE</code>", parse_mode=ParseMode.HTML)
+            return
+        code = context.args[0].strip().upper()
+        updated = self.storage.mark_code_status(code, "expired")
+        if updated:
+            await update.message.reply_text(f"🚫 Marked <code>{esc(code)}</code> as expired.", parse_mode=ParseMode.HTML)
+        else:
+            await update.message.reply_text(f"❌ Code <code>{esc(code)}</code> not found.", parse_mode=ParseMode.HTML)
+
+    async def cmd_settings(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        if not update.effective_chat or not update.message:
+            return
+        sub = self.storage.upsert_subscriber(update.effective_chat.id)
+        await update.message.reply_text(
+            "⚙️ <b>FC Mobile Push Alert Settings</b>\n"
+            f"Your Chat ID: <code>{update.effective_chat.id}</code>\n\n"
+            "Tap any option below to turn alerts ON or OFF:",
+            parse_mode=ParseMode.HTML,
+            reply_markup=settings_keyboard(sub),
+        )
+
+    async def cmd_id(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        if not update.effective_chat or not update.message:
+            return
+        await update.message.reply_text(
+            f"🆔 Your Telegram Chat ID is: <code>{update.effective_chat.id}</code>\n"
+            "<i>Paste this into DEFAULT_CHAT_ID in your cloud host environment variables so you stay subscribed after restarts.</i>",
+            parse_mode=ParseMode.HTML,
+        )
+
+    async def cmd_stop(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        if not update.effective_chat or not update.message:
+            return
+        self.storage.remove_subscriber(update.effective_chat.id)
+        await update.message.reply_text(
+            "🔕 You have been unsubscribed from automatic FC Mobile push alerts.\n"
+            "You can still use commands like /news, /codes, and /reset anytime, or send /start to re-subscribe."
+        )
+
+    # --- Inline button callbacks ---
+
+    async def on_callback(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        query = update.callback_query
+        if not query or not query.data or not update.effective_chat:
+            return
+        await query.answer()
+        chat_id = update.effective_chat.id
+        data = query.data
+
+        if data == "menu:home":
+            await query.edit_message_text(
+                format_welcome_message(),
+                parse_mode=ParseMode.HTML,
+                reply_markup=main_menu_keyboard(),
+            )
+            return
+
+        if data == "menu:news":
+            items = self.storage.get_recent_news(limit=6)
+            if not items:
+                fetched = await self.news_fetcher.fetch_all()
+                if fetched:
+                    self.storage.record_news(fetched)
+                    self.storage.set_meta("news_seeded", "1")
+                    items = self.storage.get_recent_news(limit=6)
+            await query.edit_message_text(
+                format_news_digest(items),
+                parse_mode=ParseMode.HTML,
+                disable_web_page_preview=True,
+                reply_markup=main_menu_keyboard(),
+            )
+            return
+
+        if data in {"menu:codes", "menu:refresh_codes"}:
+            if data == "menu:refresh_codes":
+                fetched = await self.codes_fetcher.fetch_all()
+                if fetched:
+                    self.storage.record_codes(fetched)
+                    self.storage.set_meta("codes_seeded", "1")
+            codes = self.storage.get_active_codes()
+            if not codes and data == "menu:codes":
+                fetched = await self.codes_fetcher.fetch_all()
+                if fetched:
+                    self.storage.record_codes(fetched)
+                    self.storage.set_meta("codes_seeded", "1")
+                    codes = self.storage.get_active_codes()
+            await query.edit_message_text(
+                format_codes_list(codes),
+                parse_mode=ParseMode.HTML,
+                disable_web_page_preview=True,
+                reply_markup=redeem_keyboard(),
+            )
+            return
+
+        if data == "menu:reset":
+            events = self.storage.list_events(chat_id=chat_id)
+            text = format_reset_status(
+                reset_hour=self.settings.reset_utc_hour,
+                reset_minute=self.settings.reset_utc_minute,
+                weekly_weekday=self.settings.weekly_reset_weekday,
+                events=events,
+            )
+            await query.edit_message_text(text, parse_mode=ParseMode.HTML, reply_markup=main_menu_keyboard())
+            return
+
+        if data == "menu:events":
+            events = self.storage.list_events(chat_id=chat_id)
+            await query.edit_message_text(
+                format_events_list(events),
+                parse_mode=ParseMode.HTML,
+                reply_markup=main_menu_keyboard(),
+            )
+            return
+
+        if data == "menu:refresh":
+            await query.edit_message_text("🔄 Checking all FC Mobile sources...", parse_mode=ParseMode.HTML)
+            fetched_news = await self.news_fetcher.fetch_all()
+            new_news = self.storage.record_news(fetched_news)
+            if fetched_news:
+                self.storage.set_meta("news_seeded", "1")
+
+            fetched_codes = await self.codes_fetcher.fetch_all()
+            new_codes = self.storage.record_codes(fetched_codes)
+            if fetched_codes:
+                self.storage.set_meta("codes_seeded", "1")
+
+            await query.edit_message_text(
+                "✅ <b>Refresh Complete!</b>\n"
+                f"• News checked: <b>{len(fetched_news)}</b> ({len(new_news)} new)\n"
+                f"• Redeem codes checked: <b>{len(fetched_codes)}</b> active ({len(new_codes)} new)",
+                parse_mode=ParseMode.HTML,
+                reply_markup=main_menu_keyboard(),
+            )
+            return
+
+        if data == "menu:settings":
+            sub = self.storage.upsert_subscriber(chat_id)
+            await query.edit_message_text(
+                "⚙️ <b>FC Mobile Push Alert Settings</b>\nTap any option below to turn alerts ON or OFF:",
+                parse_mode=ParseMode.HTML,
+                reply_markup=settings_keyboard(sub),
+            )
+            return
+
+        if data.startswith("toggle:"):
+            sub = self.storage.upsert_subscriber(chat_id)
+            key = data.split(":", 1)[1]
+            if key == "news":
+                sub = self.storage.update_subscriber_prefs(chat_id, news_enabled=not sub.news_enabled)
+            elif key == "codes":
+                sub = self.storage.update_subscriber_prefs(chat_id, codes_enabled=not sub.codes_enabled)
+            elif key == "resets":
+                sub = self.storage.update_subscriber_prefs(chat_id, resets_enabled=not sub.resets_enabled)
+            await query.edit_message_text(
+                "⚙️ <b>FC Mobile Push Alert Settings</b>\nTap any option below to turn alerts ON or OFF:",
+                parse_mode=ParseMode.HTML,
+                reply_markup=settings_keyboard(sub),
+            )
