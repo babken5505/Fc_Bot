@@ -3,15 +3,17 @@ from __future__ import annotations
 import logging
 from datetime import datetime, time, timedelta, timezone
 
+import httpx
 from telegram import BotCommand, InputMediaPhoto, Update
 from telegram.constants import ParseMode
-from telegram.error import BadRequest, Forbidden, TelegramError
+from telegram.error import BadRequest, Forbidden, NetworkError, TelegramError, TimedOut
 from telegram.ext import (
     Application,
     CallbackQueryHandler,
     CommandHandler,
     ContextTypes,
 )
+from telegram.request import HTTPXRequest
 
 from fc_bot.config import Settings
 from fc_bot.fetchers import CodesFetcher, NewsFetcher, PlayersFetcher
@@ -68,10 +70,30 @@ class FCMobileBot:
         if settings.default_chat_id is not None:
             self.storage.upsert_subscriber(settings.default_chat_id)
 
+    @staticmethod
+    def _build_telegram_request(*, read_timeout: float = 20.0) -> HTTPXRequest:
+        """Build an IPv4-forced HTTPXRequest with retries to avoid Railway IPv6 ConnectTimeout issues."""
+        transport = httpx.AsyncHTTPTransport(
+            local_address="0.0.0.0",
+            retries=2,
+            limits=httpx.Limits(max_connections=64, max_keepalive_connections=20, keepalive_expiry=30.0),
+        )
+        return HTTPXRequest(
+            connection_pool_size=64,
+            connect_timeout=15.0,
+            read_timeout=read_timeout,
+            write_timeout=20.0,
+            pool_timeout=10.0,
+            media_write_timeout=30.0,
+            httpx_kwargs={"transport": transport},
+        )
+
     def build_application(self) -> Application:
         app = (
             Application.builder()
             .token(self.settings.telegram_bot_token)
+            .request(self._build_telegram_request(read_timeout=20.0))
+            .get_updates_request(self._build_telegram_request(read_timeout=35.0))
             .post_init(self._post_init)
             .post_shutdown(self._post_shutdown)
             .build()
@@ -98,9 +120,19 @@ class FCMobileBot:
         # Inline button callbacks
         app.add_handler(CallbackQueryHandler(self.on_callback))
 
+        # Global error handler so transient Telegram network timeouts are logged cleanly
+        app.add_error_handler(self._on_error)
+
         # Scheduled background jobs
         self._schedule_jobs(app)
         return app
+
+    async def _on_error(self, update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
+        err = context.error
+        if isinstance(err, (TimedOut, NetworkError)):
+            logger.warning("Transient Telegram network error: %s", err)
+            return
+        logger.error("Unhandled exception while handling update %s", update, exc_info=err)
 
     async def _post_init(self, app: Application) -> None:
         if self.settings.health_port is not None:
@@ -1074,7 +1106,10 @@ class FCMobileBot:
         query = update.callback_query
         if not query or not query.data or not update.effective_chat:
             return
-        await query.answer()
+        try:
+            await query.answer()
+        except TelegramError as exc:
+            logger.debug("query.answer failed (%s); continuing callback handling.", exc)
         chat_id = update.effective_chat.id
         data = query.data
 

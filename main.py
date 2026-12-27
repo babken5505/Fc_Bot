@@ -29,7 +29,7 @@ def main() -> None:
     app = bot.build_application()
     logging.info("Starting FC Mobile Telegram Bot (polling)...")
     try:
-        app.run_polling(drop_pending_updates=True)
+        app.run_polling(drop_pending_updates=True, bootstrap_retries=-1)
     finally:
         bot.storage.close()
 
