@@ -47,7 +47,8 @@ class PlayerCard:
     ovr: int
     position: str
     program: str = ""
-    section: str = "latest"  # "latest" | "top"
+    event_tag: str = ""
+    section: str = "latest"  # "event" | "latest" | "top"
     image_url: str = ""
     pac: int = 0
     sho: int = 0
@@ -62,6 +63,8 @@ class PlayerCard:
     height_cm: int = 0
     meta_rating: float = 0.0
     base_price: int = 0
+    shard_cost: int = 0
+    shard_sell: int = 0
     auctionable: bool = True
     playstyles: tuple[str, ...] = ()
     detailed_stats: tuple[tuple[str, int], ...] = ()

@@ -6,6 +6,7 @@ from datetime import datetime, timezone
 
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup
 
+from fc_bot.fetchers.players_fetcher import humanize_event_name
 from fc_bot.models import EventCountdown, NewsItem, PlayerCard, RedeemCode, Subscriber
 from fc_bot.schedule_utils import (
     WEEKDAY_NAMES,
@@ -91,6 +92,7 @@ def main_menu_keyboard() -> InlineKeyboardMarkup:
                 InlineKeyboardButton("🔄 Check Now", callback_data="menu:refresh"),
             ],
             [
+                InlineKeyboardButton("💎 Event Shards", callback_data="menu:shards"),
                 InlineKeyboardButton("⚙️ Alert Settings", callback_data="menu:settings"),
             ],
         ]
@@ -207,6 +209,12 @@ def format_coins(amount: int) -> str:
     return str(amount)
 
 
+def format_shards(amount: int) -> str:
+    if amount <= 0:
+        return ""
+    return f"{amount:,}"
+
+
 def players_browser_keyboard(
     player: PlayerCard,
     *,
@@ -227,21 +235,30 @@ def players_browser_keyboard(
             ]
         )
 
-    latest_label = "✅ 🆕 Latest Drops" if section == "latest" else "🆕 Latest Drops"
-    top_label = "✅ 🔥 Top New OVR" if section == "top" else "🔥 Top New OVR"
+    event_label = "✅ 🏆 Event" if section == "event" else "🏆 Event"
+    top_label = "✅ 🔥 Top OVR" if section == "top" else "🔥 Top OVR"
+    latest_label = "✅ 🆕 Latest" if section == "latest" else "🆕 Latest"
     rows.append(
         [
-            InlineKeyboardButton(latest_label, callback_data="players:tab:latest"),
+            InlineKeyboardButton(event_label, callback_data="players:tab:event"),
             InlineKeyboardButton(top_label, callback_data="players:tab:top"),
+            InlineKeyboardButton(latest_label, callback_data="players:tab:latest"),
         ]
     )
 
-    action_row: list[InlineKeyboardButton] = []
+    detail_row: list[InlineKeyboardButton] = [
+        InlineKeyboardButton("📋 Full Shard List", callback_data=f"players:list:{section}"),
+    ]
     if player.detailed_stats:
-        action_row.append(InlineKeyboardButton("📊 Full Stats", callback_data=f"players:stats:{player.asset_id}"))
-    action_row.append(InlineKeyboardButton("🔄 Refresh", callback_data=f"players:refresh:{section}"))
-    action_row.append(InlineKeyboardButton("🏠 Menu", callback_data="menu:home_new"))
-    rows.append(action_row)
+        detail_row.append(InlineKeyboardButton("📊 Full Stats", callback_data=f"players:stats:{player.asset_id}"))
+    rows.append(detail_row)
+
+    rows.append(
+        [
+            InlineKeyboardButton("🔄 Refresh", callback_data=f"players:refresh:{section}"),
+            InlineKeyboardButton("🏠 Menu", callback_data="menu:home_new"),
+        ]
+    )
     return InlineKeyboardMarkup(rows)
 
 
@@ -249,7 +266,12 @@ def player_alert_keyboard(player: PlayerCard) -> InlineKeyboardMarkup:
     rows: list[list[InlineKeyboardButton]] = []
     if player.detailed_stats:
         rows.append([InlineKeyboardButton("📊 Full Stats", callback_data=f"players:stats:{player.asset_id}")])
-    rows.append([InlineKeyboardButton("⚽ Browse New Players", callback_data="menu:players")])
+    rows.append(
+        [
+            InlineKeyboardButton("📋 Event Shard List", callback_data="players:list:event"),
+            InlineKeyboardButton("⚽ Browse Players", callback_data="menu:players"),
+        ]
+    )
     return InlineKeyboardMarkup(rows)
 
 
@@ -262,11 +284,17 @@ def format_player_card_caption(
 ) -> str:
     """Format a RenderZ player card caption (<= 1024 chars) readable right inside Telegram."""
     sec = section or player.section
-    sec_label = "🔥 Top New OVR" if sec == "top" else "🆕 Latest Drops"
+    if sec == "event":
+        event_title = humanize_event_name(player.event_tag, player.program)
+        sec_label = f"🏆 {event_title} (122–124)"
+    elif sec == "top":
+        sec_label = "🔥 Top 122–124 OVR"
+    else:
+        sec_label = "🆕 Latest Drops"
     counter = f"  •  <b>{index + 1}/{total}</b>" if (index is not None and total is not None) else ""
 
     lines = [
-        f"⚽ <b>New Players • {sec_label}</b>{counter}",
+        f"⚽ <b>New Players • {esc(sec_label)}</b>{counter}",
         f"<b>{esc(player.name)} — {player.ovr} OVR ({esc(player.position)})</b>",
     ]
 
@@ -281,6 +309,14 @@ def format_player_card_caption(
         meta_bits.append(f"💰 {format_coins(player.base_price)} Coins")
     if meta_bits:
         lines.append(f"<i>{' • '.join(meta_bits)}</i>")
+
+    if player.shard_cost > 0:
+        shard_line = f"💎 <b>Shard Cost:</b> {format_shards(player.shard_cost)} Star Shards"
+        if player.shard_sell > 0:
+            shard_line += f" <i>(Release: {format_shards(player.shard_sell)})</i>"
+        lines.append(shard_line)
+    elif sec == "event" and not player.auctionable:
+        lines.append("💎 <b>Shard Cost:</b> <i>Pack / Event Exclusive</i>")
 
     if any((player.pac, player.sho, player.pas, player.dri, player.def_stat, player.phy)):
         if player.position.upper() == "GK":
@@ -320,6 +356,81 @@ def format_player_card_caption(
     if len(caption) > 1020:
         caption = caption[:1017].rstrip() + "..."
     return caption
+
+
+def format_players_shard_list(players: list[PlayerCard], *, section: str = "event") -> list[str]:
+    """Render a full OVR-grouped list of players with exact Star Shard costs (chunked for Telegram)."""
+    if not players:
+        return [
+            "⚽ <b>FC Mobile Players &amp; Shard Costs</b>\n\n"
+            "No players cached yet. Tap <b>🔄 Refresh</b> or run /refresh."
+        ]
+
+    ovrs = sorted({p.ovr for p in players}, reverse=True)
+    ovr_span = f"{ovrs[-1]}–{ovrs[0]} OVR" if len(ovrs) > 1 else f"{ovrs[0]} OVR"
+
+    if section == "event":
+        sample = players[0]
+        event_title = humanize_event_name(sample.event_tag, sample.program)
+        header = (
+            f"🏆 <b>{esc(event_title)} — {ovr_span} Players &amp; Shard Costs</b>\n"
+            f"<i>{len(players)} players • Star Signings prices from RenderZ</i>"
+        )
+    elif section == "top":
+        header = (
+            f"🔥 <b>Top {ovr_span} Players &amp; Shard Costs</b>\n"
+            f"<i>{len(players)} players • Star Signings prices from RenderZ</i>"
+        )
+    else:
+        header = (
+            f"🆕 <b>Latest Drops — Players &amp; Shard Costs</b>\n"
+            f"<i>{len(players)} players • Source: RenderZ</i>"
+        )
+
+    blocks: list[str] = []
+    for ovr in ovrs:
+        tier = [p for p in players if p.ovr == ovr]
+        tier_lines = [f"<b>⭐ {ovr} OVR ({len(tier)})</b>"]
+        for p in tier:
+            if p.shard_cost > 0:
+                cost_str = f"💎 <b>{format_shards(p.shard_cost)}</b> Shards"
+                if p.shard_sell > 0:
+                    cost_str += f" <i>(Sell: {format_shards(p.shard_sell)})</i>"
+            elif not p.auctionable:
+                cost_str = "📦 <i>Pack / Exclusive</i>"
+            elif p.base_price > 0:
+                cost_str = f"💰 {format_coins(p.base_price)} Coins"
+            else:
+                cost_str = "<i>N/A</i>"
+            prog_suffix = f" · {esc(p.program)}" if (section != "event" and p.program) else ""
+            tier_lines.append(f"• <b>{esc(p.name)}</b> ({esc(p.position)}) — {cost_str}{prog_suffix}")
+        blocks.append("\n".join(tier_lines))
+
+    chunks: list[str] = []
+    current = header
+    for block in blocks:
+        candidate = f"{current}\n\n{block}"
+        if len(candidate) <= MESSAGE_MAX_CHARS:
+            current = candidate
+        else:
+            chunks.append(current)
+            # If a single OVR tier block exceeds MESSAGE_MAX_CHARS, split line by line
+            if len(block) > MESSAGE_MAX_CHARS:
+                sub = ""
+                for line in block.split("\n"):
+                    cand_sub = f"{sub}\n{line}" if sub else line
+                    if len(cand_sub) <= MESSAGE_MAX_CHARS:
+                        sub = cand_sub
+                    else:
+                        if sub:
+                            chunks.append(sub)
+                        sub = line
+                current = sub
+            else:
+                current = block
+    if current:
+        chunks.append(current)
+    return chunks
 
 
 _STAT_GROUPS_OUTFIELD: list[tuple[str, list[tuple[str, str]]]] = [
@@ -376,7 +487,8 @@ def format_help_message() -> str:
     return (
         "⚽ <b>FC Mobile Bot Commands</b>\n\n"
         "🖼️ /news — Browse FC Mobile picture news right inside Telegram\n"
-        "⚽ /players — New Players chapter (Latest Drops &amp; Top New OVR from RenderZ)\n"
+        "⚽ /players — Latest Event 122–124 OVR cards, shard costs &amp; stats (RenderZ)\n"
+        "💎 /shards — Full latest event 122–124 OVR player list with Star Shard costs\n"
         "🎁 /codes — Active FC Mobile redeem codes (tap to copy)\n"
         "⏰ /reset — Live countdown to Daily &amp; Weekly resets\n"
         "📅 /events — View your tracked event countdowns\n"

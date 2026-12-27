@@ -29,6 +29,7 @@ from fc_bot.formatting import (
     format_news_full_article,
     format_player_card_caption,
     format_player_full_stats,
+    format_players_shard_list,
     format_reset_status,
     format_welcome_message,
     main_menu_keyboard,
@@ -81,6 +82,7 @@ class FCMobileBot:
         app.add_handler(CommandHandler("help", self.cmd_help))
         app.add_handler(CommandHandler("news", self.cmd_news))
         app.add_handler(CommandHandler("players", self.cmd_players))
+        app.add_handler(CommandHandler("shards", self.cmd_shards))
         app.add_handler(CommandHandler("codes", self.cmd_codes))
         app.add_handler(CommandHandler("refresh", self.cmd_refresh))
         app.add_handler(CommandHandler("reset", self.cmd_reset))
@@ -109,7 +111,8 @@ class FCMobileBot:
             [
                 BotCommand("start", "Subscribe & open main menu"),
                 BotCommand("news", "Browse FC Mobile picture news in Telegram"),
-                BotCommand("players", "New Players chapter & card stats from RenderZ"),
+                BotCommand("players", "Latest event 122-124 cards, shard costs & stats"),
+                BotCommand("shards", "Full latest event 122-124 shard cost list"),
                 BotCommand("codes", "Active FC Mobile redeem codes"),
                 BotCommand("reset", "Daily & weekly reset countdown timers"),
                 BotCommand("events", "View tracked event countdowns"),
@@ -445,27 +448,62 @@ class FCMobileBot:
 
         await self._safe_send(context, chat_id, text, reply_markup=reply_markup, disable_web_page_preview=True)
 
+    @staticmethod
+    def _normalize_player_section(section: str) -> str:
+        low = (section or "").strip().lower()
+        if low in {"top", "ovr", "best", "promo", "icons"}:
+            return "top"
+        if low in {"latest", "new", "drops"}:
+            return "latest"
+        return "event"
+
+    @staticmethod
+    def _section_default_limit(section: str) -> int:
+        if section == "event":
+            return 100
+        if section == "top":
+            return 60
+        return 30
+
     async def _load_players(
         self,
-        section: str = "latest",
-        limit: int = 12,
+        section: str = "event",
+        limit: int | None = None,
         *,
         force_refresh: bool = False,
     ) -> list[PlayerCard]:
-        sec = "top" if section == "top" else "latest"
+        sec = self._normalize_player_section(section)
+        lim = limit if limit is not None else self._section_default_limit(sec)
         players: list[PlayerCard] = []
         if not force_refresh:
-            players = self.storage.list_players(section=sec, limit=limit)
+            players = self.storage.list_players(section=sec, limit=lim)
         if force_refresh or not players:
             fetched = await self.players_fetcher.fetch_all()
             if fetched:
                 self.storage.record_players(fetched)
                 self.storage.set_meta("players_seeded", "1")
-            players = self.storage.list_players(section=sec, limit=limit)
+            players = self.storage.list_players(section=sec, limit=lim)
             if not players:
-                fallback_sec = "latest" if sec == "top" else "top"
-                players = self.storage.list_players(section=fallback_sec, limit=limit)
+                for fallback_sec in ("event", "top", "latest"):
+                    if fallback_sec == sec:
+                        continue
+                    players = self.storage.list_players(section=fallback_sec, limit=lim)
+                    if players:
+                        break
         return players
+
+    async def _send_players_shard_list(
+        self,
+        context: ContextTypes.DEFAULT_TYPE,
+        chat_id: int,
+        players: list[PlayerCard],
+        *,
+        section: str = "event",
+    ) -> None:
+        chunks = format_players_shard_list(players, section=section)
+        for idx, chunk in enumerate(chunks):
+            kb = main_menu_keyboard() if idx == len(chunks) - 1 else None
+            await self._safe_send(context, chat_id, chunk, reply_markup=kb)
 
     async def _send_players_browser_card(
         self,
@@ -761,22 +799,33 @@ class FCMobileBot:
         if not update.effective_chat or not update.message:
             return
         chat_id = update.effective_chat.id
-        section = "latest"
+        section = "event"
         count: int | None = None
+        show_list = False
 
         if context.args:
             first = context.args[0].strip().lower()
-            if first in {"top", "ovr", "best", "promo", "icons"}:
+            if first in {"list", "shards", "shard", "all"}:
+                show_list = True
+                if len(context.args) > 1:
+                    section = self._normalize_player_section(context.args[1])
+            elif first in {"event", "ww", "ww27", "latest_event"}:
+                section = "event"
+            elif first in {"top", "ovr", "best", "promo", "icons"}:
                 section = "top"
             elif first in {"latest", "new", "drops"}:
                 section = "latest"
             else:
                 try:
-                    count = max(1, min(5, int(first)))
+                    count = max(1, min(10, int(first)))
                 except ValueError:
                     pass
 
-        players = await self._load_players(section=section, limit=12)
+        players = await self._load_players(section=section)
+        if show_list:
+            await self._send_players_shard_list(context, chat_id, players, section=section)
+            return
+
         if count is not None and players:
             subset = players[:count]
             for idx, player in enumerate(subset):
@@ -791,6 +840,15 @@ class FCMobileBot:
             return
 
         await self._send_players_browser_card(context, chat_id, players, section=section, index=0)
+
+    async def cmd_shards(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        if not update.effective_chat or not update.message:
+            return
+        section = "event"
+        if context.args:
+            section = self._normalize_player_section(context.args[0])
+        players = await self._load_players(section=section)
+        await self._send_players_shard_list(context, update.effective_chat.id, players, section=section)
 
     async def cmd_codes(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         if not update.message:
@@ -1051,36 +1109,45 @@ class FCMobileBot:
             return
 
         if data == "menu:players":
-            players = await self._load_players(section="latest", limit=12)
-            await self._send_players_browser_card(context, chat_id, players, section="latest", index=0)
+            players = await self._load_players(section="event")
+            await self._send_players_browser_card(context, chat_id, players, section="event", index=0)
+            return
+
+        if data == "menu:shards":
+            players = await self._load_players(section="event")
+            await self._send_players_shard_list(context, chat_id, players, section="event")
             return
 
         if data == "players:noop":
             return
 
         if data.startswith("players:tab:"):
-            sec = data.split(":", 2)[2]
-            sec = "top" if sec == "top" else "latest"
-            players = await self._load_players(section=sec, limit=12)
+            sec = self._normalize_player_section(data.split(":", 2)[2])
+            players = await self._load_players(section=sec)
             await self._edit_players_browser_card(query, context, chat_id, players, section=sec, index=0)
             return
 
         if data.startswith("players:page:"):
             parts = data.split(":")
-            sec = parts[2] if len(parts) > 2 and parts[2] == "top" else "latest"
+            sec = self._normalize_player_section(parts[2] if len(parts) > 2 else "event")
             try:
                 target_idx = int(parts[3]) if len(parts) > 3 else 0
             except ValueError:
                 target_idx = 0
-            players = await self._load_players(section=sec, limit=12)
+            players = await self._load_players(section=sec)
             await self._edit_players_browser_card(query, context, chat_id, players, section=sec, index=target_idx)
             return
 
         if data.startswith("players:refresh:"):
-            sec = data.split(":", 2)[2]
-            sec = "top" if sec == "top" else "latest"
-            players = await self._load_players(section=sec, limit=12, force_refresh=True)
+            sec = self._normalize_player_section(data.split(":", 2)[2])
+            players = await self._load_players(section=sec, force_refresh=True)
             await self._edit_players_browser_card(query, context, chat_id, players, section=sec, index=0)
+            return
+
+        if data.startswith("players:list:"):
+            sec = self._normalize_player_section(data.split(":", 2)[2])
+            players = await self._load_players(section=sec)
+            await self._send_players_shard_list(context, chat_id, players, section=sec)
             return
 
         if data.startswith("players:stats:"):

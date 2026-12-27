@@ -19,7 +19,9 @@ from fc_bot.fetchers.news_fetcher import (
 from fc_bot.fetchers.players_fetcher import (
     parse_renderz_home_latest,
     parse_renderz_player_detail,
+    parse_renderz_players_data_json,
     parse_renderz_players_page,
+    select_latest_event_players,
 )
 from fc_bot.formatting import (
     format_codes_list,
@@ -29,7 +31,9 @@ from fc_bot.formatting import (
     format_news_full_article,
     format_player_card_caption,
     format_player_full_stats,
+    format_players_shard_list,
     format_reset_status,
+    format_shards,
 )
 from fc_bot.health import HealthServer
 from fc_bot.models import NewsItem, PlayerCard, RedeemCode
@@ -567,6 +571,178 @@ async def test_bot_players_polling_and_callbacks(tmp_path):
         upd = SimpleNamespace(callback_query=query_stats, effective_chat=SimpleNamespace(id=777))
         await bot.on_callback(upd, fake_context)
         assert "Stand Tackle: <b>163</b>" in fake_context.bot.send_message.call_args_list[-1].kwargs["text"]
+    finally:
+        storage.close()
+
+
+@pytest.mark.asyncio
+async def test_latest_event_122_124_shard_cost_parsing_storage_and_list(tmp_path):
+    # 1. Verify SvelteKit __data.json decoding & latest event 122-124 selection
+    sk_payload = {
+        "nodes": [
+            None,
+            None,
+            None,
+            {
+                "type": "data",
+                "data": [
+                    {"players": 1, "hasMore": 2},
+                    [3, 14, 25, 36],
+                    False,
+                    # Player 1: 124 LB Theo Hernández (WW27, untradeable)
+                    {
+                        "assetId": 4,
+                        "rating": 5,
+                        "cardName": 6,
+                        "firstName": 7,
+                        "lastName": 8,
+                        "position": 9,
+                        "source": 10,
+                        "tags": 11,
+                        "auctionable": 12,
+                        "added": 13,
+                    },
+                    24056306,
+                    124,
+                    "Hernández",
+                    "Theo",
+                    "Hernández",
+                    "LB",
+                    "PROGRAM_WW27",
+                    "WW27,PHASE_3,BASEOVR_124",
+                    False,
+                    "2026-12-23T11:40:34Z",
+                    # Player 2: 123 CM Frenkie de Jong (WW27, untradeable)
+                    {
+                        "assetId": 15,
+                        "rating": 16,
+                        "cardName": 17,
+                        "firstName": 18,
+                        "lastName": 19,
+                        "position": 20,
+                        "source": 21,
+                        "tags": 22,
+                        "auctionable": 23,
+                        "added": 24,
+                    },
+                    24056318,
+                    123,
+                    "de Jong",
+                    "Frenkie",
+                    "de Jong",
+                    "CM",
+                    "PROGRAM_WW27",
+                    "WW27,PHASE_3,BASEOVR_123",
+                    False,
+                    "2026-12-23T11:40:34Z",
+                    # Player 3: 122 GK David de Gea (WW27, untradeable)
+                    {
+                        "assetId": 26,
+                        "rating": 27,
+                        "cardName": 28,
+                        "firstName": 29,
+                        "lastName": 30,
+                        "position": 31,
+                        "source": 32,
+                        "tags": 33,
+                        "auctionable": 34,
+                        "added": 35,
+                    },
+                    24056308,
+                    122,
+                    "De Gea",
+                    "David",
+                    "De Gea",
+                    "GK",
+                    "PROGRAM_WW27",
+                    "WW27,PHASE_3,BASEOVR_122",
+                    False,
+                    "2026-12-23T11:40:34Z",
+                    # Player 4: Older event 124 CB (RV27)
+                    {
+                        "assetId": 37,
+                        "rating": 38,
+                        "cardName": 39,
+                        "firstName": 40,
+                        "lastName": 41,
+                        "position": 42,
+                        "source": 43,
+                        "tags": 44,
+                        "auctionable": 45,
+                        "added": 46,
+                    },
+                    30924122,
+                    124,
+                    "Torres",
+                    "Fernando",
+                    "Torres",
+                    "ST",
+                    "PROGRAM_ICONS",
+                    "RV27,ICONS10",
+                    False,
+                    "2026-12-09T14:02:38Z",
+                ],
+            },
+        ]
+    }
+    parsed, has_more = parse_renderz_players_data_json(sk_payload)
+    assert has_more is False
+    assert len(parsed) == 4
+    tag, event_cards = select_latest_event_players(parsed, preferred_program_tags=["WW27"], min_ovr=122, max_ovr=124)
+    assert tag == "WW27"
+    assert [p.ovr for p in event_cards] == [124, 123, 122]
+
+    # 2. Enrich with Star Signings shard price from player detail HTML
+    theo_detail = (
+        '<html><head><meta property="og:title" content="Theo Hernández 124 OVR LB - Winter Wonders 27 | FC Mobile" /></head>'
+        '<body><script>id:24056306,firstName:"Theo",lastName:"Hernández",auctionable:false,'
+        'auction:{purchasePrice:68885,sellPrice:10000,canPurchase:true,'
+        'purchaseCurrencyImage:"https://images-v2-unsigned.renderz.app/common_STAR_SHARD_S",'
+        'sellCurrencyImage:"https://images-v2-unsigned.renderz.app/common_STAR_SHARD_S"}</script></body></html>'
+    )
+    theo_enriched = parse_renderz_player_detail(theo_detail, event_cards[0])
+    assert theo_enriched.shard_cost == 68885
+    assert theo_enriched.shard_sell == 10000
+    assert format_shards(theo_enriched.shard_cost) == "68,885"
+
+    dejong_enriched = PlayerCard(**{**event_cards[1].__dict__, "shard_cost": 28290, "shard_sell": 5000})
+    degea_enriched = PlayerCard(**{**event_cards[2].__dict__, "shard_cost": 17595, "shard_sell": 3500})
+
+    # 3. Caption & full grouped shard list formatting
+    cap = format_player_card_caption(theo_enriched, section="event", index=0, total=3)
+    assert "68,885 Star Shards" in cap
+    assert "Release: 10,000" in cap
+    assert "Winter Wonders 27" in cap
+
+    chunks = format_players_shard_list([theo_enriched, dejong_enriched, degea_enriched], section="event")
+    assert len(chunks) == 1
+    body = chunks[0]
+    assert "Winter Wonders 27 — 122–124 OVR Players &amp; Shard Costs" in body
+    assert "⭐ 124 OVR (1)" in body and "68,885" in body
+    assert "⭐ 123 OVR (1)" in body and "28,290" in body
+    assert "⭐ 122 OVR (1)" in body and "17,595" in body
+
+    # 4. Storage persistence & bot callback for full shard list
+    settings = Settings(telegram_bot_token="123456:TESTTOKEN", db_path=tmp_path / "shards.db")
+    storage = Storage(settings.db_path)
+    try:
+        storage.record_players([theo_enriched, dejong_enriched, degea_enriched])
+        stored_event = storage.list_players(section="event", limit=100)
+        assert len(stored_event) == 3
+        assert stored_event[0].shard_cost == 68885
+        assert stored_event[2].shard_cost == 17595
+
+        bot = FCMobileBot(settings, storage=storage)
+        fake_context = SimpleNamespace(bot=SimpleNamespace(send_message=AsyncMock(), send_photo=AsyncMock()))
+        query_list = SimpleNamespace(
+            data="players:list:event",
+            answer=AsyncMock(),
+            message=SimpleNamespace(photo=[object()]),
+        )
+        upd = SimpleNamespace(callback_query=query_list, effective_chat=SimpleNamespace(id=555))
+        await bot.on_callback(upd, fake_context)
+        sent_text = fake_context.bot.send_message.call_args_list[-1].kwargs["text"]
+        assert "68,885" in sent_text and "28,290" in sent_text and "17,595" in sent_text
     finally:
         storage.close()
 

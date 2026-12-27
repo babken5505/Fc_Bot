@@ -80,6 +80,7 @@ class Storage:
                     ovr INTEGER NOT NULL,
                     position TEXT NOT NULL,
                     program TEXT NOT NULL DEFAULT '',
+                    event_tag TEXT NOT NULL DEFAULT '',
                     image_url TEXT NOT NULL DEFAULT '',
                     pac INTEGER NOT NULL DEFAULT 0,
                     sho INTEGER NOT NULL DEFAULT 0,
@@ -94,12 +95,16 @@ class Storage:
                     height_cm INTEGER NOT NULL DEFAULT 0,
                     meta_rating REAL NOT NULL DEFAULT 0.0,
                     base_price INTEGER NOT NULL DEFAULT 0,
+                    shard_cost INTEGER NOT NULL DEFAULT 0,
+                    shard_sell INTEGER NOT NULL DEFAULT 0,
                     auctionable INTEGER NOT NULL DEFAULT 1,
                     playstyles TEXT NOT NULL DEFAULT '[]',
                     detailed_stats TEXT NOT NULL DEFAULT '{}',
                     added_at TEXT NOT NULL DEFAULT '',
+                    in_event INTEGER NOT NULL DEFAULT 0,
                     in_latest INTEGER NOT NULL DEFAULT 0,
                     in_top INTEGER NOT NULL DEFAULT 0,
+                    event_rank INTEGER NOT NULL DEFAULT 9999,
                     latest_rank INTEGER NOT NULL DEFAULT 9999,
                     top_rank INTEGER NOT NULL DEFAULT 9999,
                     fetched_at TEXT NOT NULL
@@ -130,6 +135,20 @@ class Storage:
         }
         if "players_enabled" not in sub_cols:
             self._conn.execute("ALTER TABLE subscribers ADD COLUMN players_enabled INTEGER NOT NULL DEFAULT 1")
+        player_cols = {
+            row["name"]
+            for row in self._conn.execute("PRAGMA table_info(seen_players)").fetchall()
+        }
+        if "event_tag" not in player_cols:
+            self._conn.execute("ALTER TABLE seen_players ADD COLUMN event_tag TEXT NOT NULL DEFAULT ''")
+        if "shard_cost" not in player_cols:
+            self._conn.execute("ALTER TABLE seen_players ADD COLUMN shard_cost INTEGER NOT NULL DEFAULT 0")
+        if "shard_sell" not in player_cols:
+            self._conn.execute("ALTER TABLE seen_players ADD COLUMN shard_sell INTEGER NOT NULL DEFAULT 0")
+        if "in_event" not in player_cols:
+            self._conn.execute("ALTER TABLE seen_players ADD COLUMN in_event INTEGER NOT NULL DEFAULT 0")
+        if "event_rank" not in player_cols:
+            self._conn.execute("ALTER TABLE seen_players ADD COLUMN event_rank INTEGER NOT NULL DEFAULT 9999")
 
     # --- Bot metadata ---
 
@@ -494,7 +513,9 @@ class Storage:
             ds = tuple((str(k), int(v)) for k, v in raw_stats.items()) if isinstance(raw_stats, dict) else ()
         except (json.JSONDecodeError, TypeError, ValueError):
             ds = ()
-        resolved_section = section or ("latest" if row["in_latest"] else "top")
+        resolved_section = section or (
+            "event" if row["in_event"] else ("latest" if row["in_latest"] else "top")
+        )
         return PlayerCard(
             asset_id=int(row["asset_id"]),
             name=row["name"],
@@ -502,6 +523,7 @@ class Storage:
             ovr=int(row["ovr"]),
             position=row["position"],
             program=row["program"],
+            event_tag=row["event_tag"],
             section=resolved_section,
             image_url=row["image_url"],
             pac=int(row["pac"]),
@@ -517,6 +539,8 @@ class Storage:
             height_cm=int(row["height_cm"]),
             meta_rating=float(row["meta_rating"]),
             base_price=int(row["base_price"]),
+            shard_cost=int(row["shard_cost"]),
+            shard_sell=int(row["shard_sell"]),
             auctionable=bool(row["auctionable"]),
             playstyles=ps,
             detailed_stats=ds,
@@ -524,7 +548,7 @@ class Storage:
         )
 
     def record_players(self, players: Iterable[PlayerCard]) -> list[PlayerCard]:
-        """Upsert RenderZ players, refresh current latest/top memberships, and return newly seen players."""
+        """Upsert RenderZ players, refresh current event/latest/top memberships, and return newly seen players."""
         player_list = list(players)
         if not player_list:
             return []
@@ -532,20 +556,30 @@ class Storage:
         new_players: list[PlayerCard] = []
         seen_new_ids: set[int] = set()
 
+        has_event = any(p.section == "event" for p in player_list)
         has_latest = any(p.section == "latest" for p in player_list)
         has_top = any(p.section == "top" for p in player_list)
 
+        event_rank = 0
         latest_rank = 0
         top_rank = 0
         with self._conn:
+            if has_event:
+                self._conn.execute("UPDATE seen_players SET in_event = 0, event_rank = 9999")
             if has_latest:
                 self._conn.execute("UPDATE seen_players SET in_latest = 0, latest_rank = 9999")
             if has_top:
                 self._conn.execute("UPDATE seen_players SET in_top = 0, top_rank = 9999")
 
             for p in player_list:
+                is_event = p.section == "event"
                 is_latest = p.section == "latest"
                 is_top = p.section == "top"
+                if is_event:
+                    event_rank += 1
+                    cur_event_rank = event_rank
+                else:
+                    cur_event_rank = 9999
                 if is_latest:
                     latest_rank += 1
                     cur_latest_rank = latest_rank
@@ -560,9 +594,10 @@ class Storage:
                 ps_json = json.dumps(list(p.playstyles))
                 ds_json = json.dumps(dict(p.detailed_stats))
                 existing = self._conn.execute(
-                    "SELECT asset_id, name, program, image_url, pac, sho, pas, dri, def_stat, phy, "
+                    "SELECT asset_id, name, program, event_tag, image_url, pac, sho, pas, dri, def_stat, phy, "
                     "skill_moves, weak_foot, preferred_foot, work_rate, height_cm, meta_rating, "
-                    "base_price, playstyles, detailed_stats, added_at, in_latest, in_top, latest_rank, top_rank "
+                    "base_price, shard_cost, shard_sell, playstyles, detailed_stats, added_at, "
+                    "in_event, in_latest, in_top, event_rank, latest_rank, top_rank "
                     "FROM seen_players WHERE asset_id = ?",
                     (p.asset_id,),
                 ).fetchone()
@@ -571,12 +606,13 @@ class Storage:
                     self._conn.execute(
                         """
                         INSERT INTO seen_players (
-                            asset_id, name, card_name, ovr, position, program, image_url,
+                            asset_id, name, card_name, ovr, position, program, event_tag, image_url,
                             pac, sho, pas, dri, def_stat, phy,
                             skill_moves, weak_foot, preferred_foot, work_rate, height_cm,
-                            meta_rating, base_price, auctionable, playstyles, detailed_stats,
-                            added_at, in_latest, in_top, latest_rank, top_rank, fetched_at
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            meta_rating, base_price, shard_cost, shard_sell, auctionable,
+                            playstyles, detailed_stats, added_at,
+                            in_event, in_latest, in_top, event_rank, latest_rank, top_rank, fetched_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                         """,
                         (
                             p.asset_id,
@@ -585,6 +621,7 @@ class Storage:
                             p.ovr,
                             p.position,
                             p.program,
+                            p.event_tag,
                             p.image_url,
                             p.pac,
                             p.sho,
@@ -599,12 +636,16 @@ class Storage:
                             p.height_cm,
                             p.meta_rating,
                             p.base_price,
+                            p.shard_cost,
+                            p.shard_sell,
                             int(p.auctionable),
                             ps_json,
                             ds_json,
                             p.added_at,
+                            int(is_event),
                             int(is_latest),
                             int(is_top),
+                            cur_event_rank,
                             cur_latest_rank,
                             cur_top_rank,
                             now,
@@ -614,8 +655,10 @@ class Storage:
                         seen_new_ids.add(p.asset_id)
                         new_players.append(p)
                 else:
+                    new_in_event = 1 if (is_event or existing["in_event"]) else 0
                     new_in_latest = 1 if (is_latest or existing["in_latest"]) else 0
                     new_in_top = 1 if (is_top or existing["in_top"]) else 0
+                    new_e_rank = cur_event_rank if is_event else existing["event_rank"]
                     new_l_rank = cur_latest_rank if is_latest else existing["latest_rank"]
                     new_t_rank = cur_top_rank if is_top else existing["top_rank"]
                     self._conn.execute(
@@ -623,17 +666,20 @@ class Storage:
                         UPDATE seen_players SET
                             name = ?,
                             program = ?,
+                            event_tag = ?,
                             image_url = ?,
                             pac = ?, sho = ?, pas = ?, dri = ?, def_stat = ?, phy = ?,
                             skill_moves = ?, weak_foot = ?, preferred_foot = ?, work_rate = ?, height_cm = ?,
-                            meta_rating = ?, base_price = ?, auctionable = ?,
+                            meta_rating = ?, base_price = ?, shard_cost = ?, shard_sell = ?, auctionable = ?,
                             playstyles = ?, detailed_stats = ?, added_at = ?,
-                            in_latest = ?, in_top = ?, latest_rank = ?, top_rank = ?, fetched_at = ?
+                            in_event = ?, in_latest = ?, in_top = ?,
+                            event_rank = ?, latest_rank = ?, top_rank = ?, fetched_at = ?
                         WHERE asset_id = ?
                         """,
                         (
                             p.name if len(p.name) >= len(existing["name"]) else existing["name"],
                             p.program or existing["program"],
+                            p.event_tag or existing["event_tag"],
                             p.image_url or existing["image_url"],
                             p.pac or existing["pac"],
                             p.sho or existing["sho"],
@@ -648,12 +694,16 @@ class Storage:
                             p.height_cm or existing["height_cm"],
                             p.meta_rating or existing["meta_rating"],
                             p.base_price or existing["base_price"],
+                            p.shard_cost or existing["shard_cost"],
+                            p.shard_sell or existing["shard_sell"],
                             int(p.auctionable),
                             ps_json if p.playstyles else existing["playstyles"],
                             ds_json if p.detailed_stats else existing["detailed_stats"],
                             p.added_at or existing["added_at"],
+                            new_in_event,
                             new_in_latest,
                             new_in_top,
+                            new_e_rank,
                             new_l_rank,
                             new_t_rank,
                             now,
@@ -662,13 +712,23 @@ class Storage:
                     )
         return new_players
 
-    def list_players(self, *, section: str = "latest", limit: int = 15) -> list[PlayerCard]:
-        if section == "top":
+    def list_players(self, *, section: str = "event", limit: int = 100) -> list[PlayerCard]:
+        if section == "event":
+            rows = self._conn.execute(
+                """
+                SELECT * FROM seen_players
+                WHERE in_event = 1
+                ORDER BY event_rank ASC, ovr DESC, shard_cost DESC
+                LIMIT ?
+                """,
+                (limit,),
+            ).fetchall()
+        elif section == "top":
             rows = self._conn.execute(
                 """
                 SELECT * FROM seen_players
                 WHERE in_top = 1
-                ORDER BY top_rank ASC, ovr DESC
+                ORDER BY top_rank ASC, ovr DESC, shard_cost DESC
                 LIMIT ?
                 """,
                 (limit,),
