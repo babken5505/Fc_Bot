@@ -486,10 +486,10 @@ def format_welcome_message() -> str:
 def format_help_message() -> str:
     return (
         "⚽ <b>FC Mobile Bot Commands</b>\n\n"
-        "🖼️ /news — Browse FC Mobile picture news right inside Telegram\n"
+        "🖼️ /news — Latest 1–2 FC Mobile picture news (Russian preferred)\n"
         "⚽ /players — Latest Event 122–124 OVR cards, shard costs &amp; stats (RenderZ)\n"
         "💎 /shards — Full latest event 122–124 OVR player list with Star Shard costs\n"
-        "🎁 /codes — Active FC Mobile redeem codes (tap to copy)\n"
+        "🎁 /codes — Latest 2 active FC Mobile redeem codes (tap to copy)\n"
         "⏰ /reset — Live countdown to Daily &amp; Weekly resets\n"
         "📅 /events — View your tracked event countdowns\n"
         "➕ /addevent <code>Name | 3d 5h</code> or <code>Name | 2026-12-31 01:00</code> — Track an event\n"
@@ -624,13 +624,13 @@ def format_new_codes_alert(codes: list[RedeemCode]) -> str:
 def format_codes_list(codes: list[RedeemCode]) -> str:
     if not codes:
         return (
-            "🎁 <b>Active FC Mobile Redeem Codes</b>\n\n"
+            "🎁 <b>Latest FC Mobile Redeem Codes</b>\n\n"
             "No active redeem codes found right now. I'll notify you as soon as a new code drops!\n"
             "Tip: If you catch a livestream code first, add it with <code>/addcode CODE Reward</code>.\n\n"
             f'🔗 Official site: <a href="{OFFICIAL_REDEEM_URL}">redeem.fcm.ea.com</a>'
         )
     lines = [
-        "🎁 <b>Active FC Mobile Redeem Codes</b>",
+        "🎁 <b>Latest FC Mobile Redeem Codes</b>",
         "<i>Tap any code to copy it:</i>\n",
     ]
     for item in codes:

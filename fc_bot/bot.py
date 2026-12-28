@@ -62,7 +62,12 @@ class FCMobileBot:
     ) -> None:
         self.settings = settings
         self.storage = storage or Storage(settings.db_path)
-        self.news_fetcher = news_fetcher or NewsFetcher(extra_rss_feeds=settings.extra_rss_feeds)
+        prefer_russian = settings.news_language.lower().startswith("ru")
+        self.news_fetcher = news_fetcher or NewsFetcher(
+            extra_rss_feeds=settings.extra_rss_feeds,
+            enrich_limit=max(4, settings.max_picture_news * 2),
+            prefer_russian=prefer_russian,
+        )
         self.codes_fetcher = codes_fetcher or CodesFetcher()
         self.players_fetcher = players_fetcher or PlayersFetcher()
         self._health_server: HealthServer | None = None
@@ -142,10 +147,10 @@ class FCMobileBot:
         await app.bot.set_my_commands(
             [
                 BotCommand("start", "Subscribe & open main menu"),
-                BotCommand("news", "Browse FC Mobile picture news in Telegram"),
+                BotCommand("news", "Latest 1-2 FC Mobile picture news (RU preferred)"),
                 BotCommand("players", "Latest event 122-124 cards, shard costs & stats"),
                 BotCommand("shards", "Full latest event 122-124 shard cost list"),
-                BotCommand("codes", "Active FC Mobile redeem codes"),
+                BotCommand("codes", "Latest 2 active FC Mobile redeem codes"),
                 BotCommand("reset", "Daily & weekly reset countdown timers"),
                 BotCommand("events", "View tracked event countdowns"),
                 BotCommand("addevent", "Track an event (Name | 3d 5h)"),
@@ -312,18 +317,19 @@ class FCMobileBot:
 
         await self._safe_send(context, chat_id, text, reply_markup=reply_markup, disable_web_page_preview=True)
 
-    async def _load_picture_news(self, limit: int = 10, *, force_refresh: bool = False) -> list[NewsItem]:
+    async def _load_picture_news(self, limit: int | None = None, *, force_refresh: bool = False) -> list[NewsItem]:
+        lim = limit if limit is not None else self.settings.max_picture_news
         items: list[NewsItem] = []
         if not force_refresh:
-            items = self.storage.get_recent_news(limit=limit, with_image_only=True)
+            items = self.storage.get_recent_news(limit=lim, with_image_only=True)
         if force_refresh or not items:
             fetched = await self.news_fetcher.fetch_all()
             if fetched:
                 self.storage.record_news(fetched)
                 self.storage.set_meta("news_seeded", "1")
-            items = self.storage.get_recent_news(limit=limit, with_image_only=True)
+            items = self.storage.get_recent_news(limit=lim, with_image_only=True)
             if not items:
-                items = self.storage.get_recent_news(limit=limit, with_image_only=False)
+                items = self.storage.get_recent_news(limit=lim, with_image_only=False)
         return items
 
     async def _send_news_browser_card(
@@ -623,8 +629,8 @@ class FCMobileBot:
         if not subscribers:
             return
 
-        # Cap burst size to avoid flooding if many articles drop at once
-        for item in new_items[:5]:
+        # Cap burst size to the configured latest picture news limit (default 2)
+        for item in new_items[: self.settings.max_picture_news]:
             caption = format_news_alert(item)
             kb = news_alert_keyboard(item)
             for sub in subscribers:
@@ -640,7 +646,7 @@ class FCMobileBot:
         codes = await self.codes_fetcher.fetch_all()
         if not codes:
             return
-        new_codes = self.storage.record_codes(codes)
+        new_codes = self.storage.record_codes(codes, refresh_ranks=True)
         seeded = self.storage.get_meta("codes_seeded") == "1"
         if not seeded:
             self.storage.set_meta("codes_seeded", "1")
@@ -649,11 +655,17 @@ class FCMobileBot:
         if not new_codes:
             return
 
+        max_codes = self.settings.max_redeem_codes
+        latest_code_set = {c.code.strip().upper() for c in codes[:max_codes]}
+        alert_codes = [c for c in new_codes if c.code in latest_code_set][:max_codes]
+        if not alert_codes:
+            return
+
         subscribers = self.storage.list_subscribers(codes_only=True)
         if not subscribers:
             return
 
-        text = format_new_codes_alert(new_codes)
+        text = format_new_codes_alert(alert_codes)
         kb = redeem_keyboard()
         for sub in subscribers:
             await self._safe_send(context, sub.chat_id, text, reply_markup=kb)
@@ -799,9 +811,10 @@ class FCMobileBot:
             return
         chat_id = update.effective_chat.id
 
+        max_news = self.settings.max_picture_news
         if context.args:
             try:
-                count = max(1, min(5, int(context.args[0])))
+                count = max(1, min(max_news, int(context.args[0])))
             except ValueError:
                 count = None
             if count is not None:
@@ -824,7 +837,7 @@ class FCMobileBot:
                     )
                 return
 
-        items = await self._load_picture_news(limit=10)
+        items = await self._load_picture_news(limit=max_news)
         await self._send_news_browser_card(context, chat_id, items, index=0)
 
     async def cmd_players(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -885,13 +898,14 @@ class FCMobileBot:
     async def cmd_codes(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         if not update.message:
             return
-        codes = self.storage.get_active_codes()
+        max_codes = self.settings.max_redeem_codes
+        codes = self.storage.get_active_codes(limit=max_codes)
         if not codes:
             fetched = await self.codes_fetcher.fetch_all()
             if fetched:
-                self.storage.record_codes(fetched)
+                self.storage.record_codes(fetched, refresh_ranks=True)
                 self.storage.set_meta("codes_seeded", "1")
-                codes = self.storage.get_active_codes()
+                codes = self.storage.get_active_codes(limit=max_codes)
 
         await update.message.reply_text(
             format_codes_list(codes),
@@ -919,15 +933,20 @@ class FCMobileBot:
             self.storage.set_meta("players_seeded", "1")
 
         fetched_codes = await self.codes_fetcher.fetch_all()
-        new_codes = self.storage.record_codes(fetched_codes)
+        new_codes = self.storage.record_codes(fetched_codes, refresh_ranks=True)
         if fetched_codes:
             self.storage.set_meta("codes_seeded", "1")
 
+        max_codes = self.settings.max_redeem_codes
+        max_news = self.settings.max_picture_news
+        latest_code_set = {c.code.strip().upper() for c in fetched_codes[:max_codes]}
+        alert_codes = [c for c in new_codes if c.code in latest_code_set][:max_codes]
+
         summary_lines = [
             "✅ <b>Refresh Complete!</b>",
-            f"• News checked: <b>{len(fetched_news)}</b> found ({len(new_news)} new)",
+            f"• News checked: <b>{min(len(fetched_news), max_news)}</b> latest ({len(new_news[:max_news])} new)",
             f"• RenderZ players checked: <b>{len(fetched_players)}</b> found ({len(new_players)} new)",
-            f"• Redeem codes checked: <b>{len(fetched_codes)}</b> active ({len(new_codes)} new)",
+            f"• Redeem codes checked: <b>{min(len(fetched_codes), max_codes)}</b> latest ({len(alert_codes)} new)",
         ]
         await status_msg.edit_text(
             "\n".join(summary_lines),
@@ -935,15 +954,15 @@ class FCMobileBot:
             reply_markup=main_menu_keyboard(),
         )
 
-        if new_codes:
+        if alert_codes:
             await update.message.reply_text(
-                format_new_codes_alert(new_codes),
+                format_new_codes_alert(alert_codes),
                 parse_mode=ParseMode.HTML,
                 reply_markup=redeem_keyboard(),
                 disable_web_page_preview=True,
             )
         if new_news and update.effective_chat:
-            for item in new_news[:3]:
+            for item in new_news[:max_news]:
                 await self._safe_send_news_item(
                     context,
                     update.effective_chat.id,
@@ -1139,7 +1158,7 @@ class FCMobileBot:
             return
 
         if data == "menu:news":
-            items = await self._load_picture_news(limit=10)
+            items = await self._load_picture_news(limit=self.settings.max_picture_news)
             await self._send_news_browser_card(context, chat_id, items, index=0)
             return
 
@@ -1206,7 +1225,7 @@ class FCMobileBot:
             return
 
         if data == "news:refresh":
-            items = await self._load_picture_news(limit=10, force_refresh=True)
+            items = await self._load_picture_news(limit=self.settings.max_picture_news, force_refresh=True)
             await self._edit_news_browser_card(query, context, chat_id, items, index=0)
             return
 
@@ -1215,7 +1234,7 @@ class FCMobileBot:
                 target_idx = int(data.split(":", 2)[2])
             except ValueError:
                 target_idx = 0
-            items = await self._load_picture_news(limit=10)
+            items = await self._load_picture_news(limit=self.settings.max_picture_news)
             await self._edit_news_browser_card(query, context, chat_id, items, index=target_idx)
             return
 
@@ -1241,24 +1260,29 @@ class FCMobileBot:
             return
 
         if data in {"menu:codes", "menu:refresh_codes"}:
+            max_codes = self.settings.max_redeem_codes
             if data == "menu:refresh_codes":
                 fetched = await self.codes_fetcher.fetch_all()
                 if fetched:
-                    self.storage.record_codes(fetched)
+                    self.storage.record_codes(fetched, refresh_ranks=True)
                     self.storage.set_meta("codes_seeded", "1")
-            codes = self.storage.get_active_codes()
+            codes = self.storage.get_active_codes(limit=max_codes)
             if not codes and data == "menu:codes":
                 fetched = await self.codes_fetcher.fetch_all()
                 if fetched:
-                    self.storage.record_codes(fetched)
+                    self.storage.record_codes(fetched, refresh_ranks=True)
                     self.storage.set_meta("codes_seeded", "1")
-                    codes = self.storage.get_active_codes()
-            await query.edit_message_text(
-                format_codes_list(codes),
-                parse_mode=ParseMode.HTML,
-                disable_web_page_preview=True,
-                reply_markup=redeem_keyboard(),
-            )
+                    codes = self.storage.get_active_codes(limit=max_codes)
+            try:
+                await query.edit_message_text(
+                    format_codes_list(codes),
+                    parse_mode=ParseMode.HTML,
+                    disable_web_page_preview=True,
+                    reply_markup=redeem_keyboard(),
+                )
+            except BadRequest as exc:
+                if "message is not modified" not in str(exc).lower():
+                    raise
             return
 
         if data == "menu:reset":
@@ -1294,15 +1318,20 @@ class FCMobileBot:
                 self.storage.set_meta("players_seeded", "1")
 
             fetched_codes = await self.codes_fetcher.fetch_all()
-            new_codes = self.storage.record_codes(fetched_codes)
+            new_codes = self.storage.record_codes(fetched_codes, refresh_ranks=True)
             if fetched_codes:
                 self.storage.set_meta("codes_seeded", "1")
 
+            max_codes = self.settings.max_redeem_codes
+            max_news = self.settings.max_picture_news
+            latest_code_set = {c.code.strip().upper() for c in fetched_codes[:max_codes]}
+            alert_codes = [c for c in new_codes if c.code in latest_code_set][:max_codes]
+
             await query.edit_message_text(
                 "✅ <b>Refresh Complete!</b>\n"
-                f"• News checked: <b>{len(fetched_news)}</b> ({len(new_news)} new)\n"
+                f"• News checked: <b>{min(len(fetched_news), max_news)}</b> latest ({len(new_news[:max_news])} new)\n"
                 f"• RenderZ players checked: <b>{len(fetched_players)}</b> ({len(new_players)} new)\n"
-                f"• Redeem codes checked: <b>{len(fetched_codes)}</b> active ({len(new_codes)} new)",
+                f"• Redeem codes checked: <b>{min(len(fetched_codes), max_codes)}</b> latest ({len(alert_codes)} new)",
                 parse_mode=ParseMode.HTML,
                 reply_markup=main_menu_keyboard(),
             )

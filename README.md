@@ -2,9 +2,9 @@
 
 A Python Telegram bot (`python-telegram-bot`) that automatically tracks and delivers **EA Sports FC Mobile** updates 24/7 via both **push alerts** and **interactive commands**:
 
-- **📰 Picture News, Patch Notes & Live Events** — monitors the [Official EA Sports FC Mobile News Hub](https://www.ea.com/games/ea-sports-fc/fc-mobile/news) and delivers photo cards, in-app full story reading, and extra in-game screenshots directly inside Telegram.
+- **📰 Picture News, Patch Notes & Live Events** — monitors the [Official EA Sports FC Mobile News Hub (RU preferred)](https://www.ea.com/ru/games/ea-sports-fc/fc-mobile/news) and delivers the latest 1–2 photo cards (preferred in Russian with automatic Russian translation fallback), in-app full story reading, and extra in-game screenshots directly inside Telegram.
 - **⚽ New Players Chapter (RenderZ)** — pulls newly dropped FC Mobile player cards and top new promo OVR cards from [RenderZ](https://renderz.app/) with HD card graphics, main stats, PlayStyles, Meta rating, and full 34-stat breakdowns inside Telegram.
-- **🎁 Redeem Codes & Free Rewards** — monitors active FC Mobile redeem code trackers (MrBelieverHub & Beebom, skipping expired/upcoming sections), formats tap-to-copy codes, and links directly to [`redeem.fcm.ea.com`](https://redeem.fcm.ea.com).
+- **🎁 Redeem Codes & Free Rewards** — monitors active FC Mobile redeem code trackers (MrBelieverHub & Beebom, skipping expired/upcoming sections), keeps only the latest 2 active tap-to-copy codes, and links directly to [`redeem.fcm.ea.com`](https://redeem.fcm.ea.com).
 - **⏰ Daily / Weekly Reset & Event Countdowns** — sends reminders 30 minutes before reset (`00:30 UTC`), at Daily Reset (`01:00 UTC`) and Weekly Reset (`Thursday 01:00 UTC`), plus custom event countdown alerts at 24h left, 1h left, and end.
 
 ---
@@ -62,9 +62,9 @@ Then pick any of these three platforms:
 | Command | Description |
 | --- | --- |
 | `/start` | Subscribe to push alerts and open the interactive menu |
-| `/news [count]` | Browse FC Mobile picture news & read full stories in Telegram |
+| `/news [1\|2]` | Latest 1–2 FC Mobile picture news (Russian preferred) & full story reader |
 | `/players [top\|latest]` | New Players chapter — RenderZ card graphics, OVR, Meta & full stats |
-| `/codes` | View active FC Mobile redeem codes (tap to copy) |
+| `/codes` | View the latest 2 active FC Mobile redeem codes (tap to copy) |
 | `/reset` | Live countdown to Daily (`01:00 UTC`) & Weekly (`Thu 01:00 UTC`) resets |
 | `/events` | List your tracked FC Mobile event countdowns |
 | `/addevent Name \| 7d` | Track an event (`3d 5h` or `2027-01-15 01:00` UTC) with 24h/1h/end alerts |

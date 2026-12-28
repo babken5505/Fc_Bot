@@ -10,11 +10,14 @@ from fc_bot.bot import FCMobileBot
 from fc_bot.config import Settings
 from fc_bot.fetchers.codes_fetcher import is_valid_code_token, parse_redeem_codes_html
 from fc_bot.fetchers.news_fetcher import (
+    has_cyrillic,
+    make_item_id,
     normalize_date_str,
     normalize_image_url,
     parse_article_html,
     parse_ea_news_html,
     parse_rss_feed,
+    translate_text_to_russian,
 )
 from fc_bot.fetchers.players_fetcher import (
     parse_renderz_home_latest,
@@ -760,5 +763,201 @@ async def test_health_server_returns_200_ok():
         assert resp.json()["status"] == "ok"
     finally:
         await server.stop()
+
+
+def test_latest_two_redeem_codes_and_russian_news_parsing(tmp_path):
+    # 1. Canonical EA item_id ignores /ru/ locale prefix and Russian dates parse cleanly
+    en_id = make_item_id("https://www.ea.com/games/ea-sports-fc/fc-mobile/news/fcm27-winter-wonders")
+    ru_id = make_item_id("https://www.ea.com/ru/games/ea-sports-fc/fc-mobile/news/fcm27-winter-wonders")
+    assert en_id == ru_id
+    assert normalize_date_str("17 декабря 2026 г.") == "2026-12-17"
+    assert normalize_date_str("4 января 2027 г.") == "2027-01-04"
+    assert has_cyrillic("Зимние чудеса") is True
+    assert has_cyrillic("Winter Wonders") is False
+
+    # 2. Russian EA news cards parse dates, strip Russian prefixes, and classify categories
+    ru_html = """
+    <html><body>
+      <article>
+        <a href="/ru/games/ea-sports-fc/fc-mobile/news/fcm27-barclaysmen">
+          <img src="https://drop-assets.ea.com/images/1/barclays.jpg" />
+          <span>Новостная статья</span>
+          <span>4 декабря 2026 г.</span>
+          Эпоха «Barclaysmen» Премьер-лиги возвращается в EA SPORTS FC™ Mobile
+        </a>
+      </article>
+      <article>
+        <a href="/ru/games/ea-sports-fc/fc-mobile/news/fcm27-patch">
+          <img src="https://drop-assets.ea.com/images/2/patch.jpg" />
+          <span>Обновления игры</span>
+          <span>3 декабря 2026 г.</span>
+          <h3>Полевые заметки: обновление геймплея</h3>
+        </a>
+      </article>
+    </body></html>
+    """
+    ru_items = parse_ea_news_html(ru_html, base_url="https://www.ea.com/ru/games/ea-sports-fc/fc-mobile/news")
+    assert len(ru_items) == 2
+    assert ru_items[0].published_at == "2026-12-04"
+    assert ru_items[0].title.startswith("Эпоха «Barclaysmen»")
+    assert ru_items[1].published_at == "2026-12-03"
+    assert ru_items[1].category == "Patch Notes"
+
+    # 3. Storage upgrades cached English news to Russian in-place and returns only latest 2 codes
+    db = Storage(tmp_path / "limits.db")
+    try:
+        en_item = NewsItem(
+            item_id=en_id,
+            title="Celebrate Winter Wonders",
+            url="https://www.ea.com/games/ea-sports-fc/fc-mobile/news/fcm27-winter-wonders",
+            category="Live Event",
+            source="EA Official",
+            summary="Holiday event guide",
+            published_at="2026-12-17",
+            image_url="https://drop-assets.ea.com/images/1/ww.jpg",
+            body="English body text.",
+        )
+        assert len(db.record_news([en_item])) == 1
+
+        ru_upgraded = NewsItem(
+            item_id=ru_id,
+            title="Отпразднуйте Зимние чудеса",
+            url="https://www.ea.com/ru/games/ea-sports-fc/fc-mobile/news/fcm27-winter-wonders",
+            category="Live Event",
+            source="EA Official",
+            summary="Руководство по праздничному событию",
+            published_at="2026-12-17",
+            image_url="https://drop-assets.ea.com/images/1/ww.jpg",
+            body="Русский текст статьи.",
+        )
+        # Same item_id -> no duplicate alert, upgraded in-place to Russian
+        assert len(db.record_news([ru_upgraded])) == 0
+        stored = db.get_news_by_id(en_id)
+        assert stored is not None
+        assert stored.title == "Отпразднуйте Зимние чудеса"
+        assert stored.summary == "Руководство по праздничному событию"
+        assert stored.body == "Русский текст статьи."
+
+        # Store 5 active codes in newest-first order -> default get_active_codes returns ONLY latest 2
+        codes_batch_1 = [
+            RedeemCode("FOOTBALLDAY", "300x Star Shards", "MrBelieverHub"),
+            RedeemCode("UNDERTHETREE", "118-120 Player", "MrBelieverHub"),
+            RedeemCode("WINTERBREAK", "Draft Voucher", "MrBelieverHub"),
+            RedeemCode("CHILLMATCH", "300x Star Shards", "MrBelieverHub"),
+            RedeemCode("OLDCODE99", "Old Pack", "Beebom"),
+        ]
+        db.record_codes(codes_batch_1, refresh_ranks=True)
+        latest_two = db.get_active_codes()
+        assert [c.code for c in latest_two] == ["FOOTBALLDAY", "UNDERTHETREE"]
+
+        # When a new code drops at the top, latest 2 updates cleanly
+        codes_batch_2 = [
+            RedeemCode("NEWYEAR27", "500x Star Shards", "MrBelieverHub"),
+            *codes_batch_1,
+        ]
+        db.record_codes(codes_batch_2, refresh_ranks=True)
+        latest_two_after = db.get_active_codes()
+        assert [c.code for c in latest_two_after] == ["NEWYEAR27", "FOOTBALLDAY"]
+    finally:
+        db.close()
+
+
+@pytest.mark.asyncio
+async def test_bot_enforces_latest_two_codes_and_picture_news_and_translation(tmp_path):
+    # Verify Russian translation helper (skips Cyrillic, translates English, falls back cleanly on error)
+    fake_client = SimpleNamespace(
+        post=AsyncMock(
+            return_value=SimpleNamespace(
+                raise_for_status=lambda: None,
+                json=lambda: [[["Зимние чудеса в FC Mobile", "Winter Wonders in FC Mobile"]]],
+            )
+        )
+    )
+    assert await translate_text_to_russian(fake_client, "Уже на русском") == "Уже на русском"
+    assert fake_client.post.call_count == 0
+    translated = await translate_text_to_russian(fake_client, "Winter Wonders in FC Mobile")
+    assert translated == "Зимние чудеса в FC Mobile"
+
+    failing_client = SimpleNamespace(post=AsyncMock(side_effect=RuntimeError("offline")))
+    assert await translate_text_to_russian(failing_client, "Fallback English") == "Fallback English"
+
+    # Verify bot limits cmd_codes, menu:news, and poll bursts to latest 2
+    settings = Settings(
+        telegram_bot_token="123456:TESTTOKEN",
+        db_path=tmp_path / "bot_limits.db",
+        max_redeem_codes=2,
+        max_picture_news=2,
+        news_language="ru",
+    )
+    storage = Storage(settings.db_path)
+    storage.upsert_subscriber(101)
+
+    five_codes = [
+        RedeemCode("CODE1", "Reward 1", "MrBelieverHub"),
+        RedeemCode("CODE2", "Reward 2", "MrBelieverHub"),
+        RedeemCode("CODE3", "Reward 3", "MrBelieverHub"),
+        RedeemCode("CODE4", "Reward 4", "Beebom"),
+        RedeemCode("CODE5", "Reward 5", "Beebom"),
+    ]
+    four_news = [
+        NewsItem(
+            f"n{i}",
+            f"Новость #{i}",
+            f"https://www.ea.com/ru/games/ea-sports-fc/fc-mobile/news/n{i}",
+            "Official News",
+            "EA Official",
+            published_at=f"2026-12-2{i}",
+            image_url=f"https://drop-assets.ea.com/images/{i}/img.jpg",
+            summary=f"Описание {i}",
+        )
+        for i in range(1, 5)
+    ]
+
+    bot = FCMobileBot(
+        settings,
+        storage=storage,
+        news_fetcher=SimpleNamespace(fetch_all=AsyncMock(return_value=four_news)),
+        codes_fetcher=SimpleNamespace(fetch_all=AsyncMock(return_value=five_codes)),
+    )
+    fake_context = SimpleNamespace(
+        args=[],
+        bot=SimpleNamespace(send_message=AsyncMock(), send_photo=AsyncMock()),
+    )
+
+    try:
+        # /codes sends only the latest 2 codes (CODE1 & CODE2), not CODE3..CODE5
+        reply_mock = AsyncMock()
+        upd_codes = SimpleNamespace(message=SimpleNamespace(reply_text=reply_mock))
+        await bot.cmd_codes(upd_codes, fake_context)
+        codes_text = reply_mock.call_args.args[0]
+        assert "CODE1" in codes_text and "CODE2" in codes_text
+        assert "CODE3" not in codes_text and "CODE5" not in codes_text
+
+        # /news loads only 2 picture news items (counter shows 1/2, not 1/4)
+        upd_news = SimpleNamespace(
+            effective_chat=SimpleNamespace(id=101),
+            message=SimpleNamespace(reply_text=AsyncMock()),
+        )
+        await bot.cmd_news(upd_news, fake_context)
+        photo_caption = fake_context.bot.send_photo.call_args.kwargs["caption"]
+        assert "1/2" in photo_caption
+        assert "Новость #4" in photo_caption
+
+        # Polling a newly added old code at bottom of Beebom (index 5) does NOT spam an alert
+        bot.codes_fetcher = SimpleNamespace(
+            fetch_all=AsyncMock(return_value=[*five_codes, RedeemCode("OLD_BOTTOM", "Old", "Beebom")])
+        )
+        await bot.job_poll_codes(fake_context)
+        assert fake_context.bot.send_message.call_count == 0
+
+        # Polling a brand-new code at the top (index 0) DOES alert
+        bot.codes_fetcher = SimpleNamespace(
+            fetch_all=AsyncMock(return_value=[RedeemCode("FRESH_TOP", "500 Shards", "MrBelieverHub"), *five_codes])
+        )
+        await bot.job_poll_codes(fake_context)
+        assert fake_context.bot.send_message.call_count == 1
+        assert "FRESH_TOP" in fake_context.bot.send_message.call_args.kwargs["text"]
+    finally:
+        storage.close()
 
 

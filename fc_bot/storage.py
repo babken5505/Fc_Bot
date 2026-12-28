@@ -1,12 +1,19 @@
 from __future__ import annotations
 
 import json
+import re
 import sqlite3
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Iterable
 
 from fc_bot.models import EventCountdown, NewsItem, PlayerCard, RedeemCode, Subscriber
+
+_CYRILLIC_RE = re.compile(r"[А-Яа-яЁё]")
+
+
+def _has_cyrillic(text: str) -> bool:
+    return bool(_CYRILLIC_RE.search(text or ""))
 
 
 def _utc_now_iso() -> str:
@@ -59,6 +66,7 @@ class Storage:
                     reward TEXT NOT NULL,
                     source TEXT NOT NULL,
                     status TEXT NOT NULL DEFAULT 'active',
+                    source_rank INTEGER NOT NULL DEFAULT 9999,
                     first_seen_at TEXT NOT NULL,
                     last_seen_at TEXT NOT NULL
                 );
@@ -149,6 +157,12 @@ class Storage:
             self._conn.execute("ALTER TABLE seen_players ADD COLUMN in_event INTEGER NOT NULL DEFAULT 0")
         if "event_rank" not in player_cols:
             self._conn.execute("ALTER TABLE seen_players ADD COLUMN event_rank INTEGER NOT NULL DEFAULT 9999")
+        code_cols = {
+            row["name"]
+            for row in self._conn.execute("PRAGMA table_info(redeem_codes)").fetchall()
+        }
+        if "source_rank" not in code_cols:
+            self._conn.execute("ALTER TABLE redeem_codes ADD COLUMN source_rank INTEGER NOT NULL DEFAULT 9999")
 
     # --- Bot metadata ---
 
@@ -347,13 +361,33 @@ class Storage:
                 else:
                     existing = self._conn.execute(
                         """
-                        SELECT summary, published_at, image_url, body, extra_images
+                        SELECT title, url, category, summary, published_at, image_url, body, extra_images
                         FROM seen_news WHERE item_id = ?
                         """,
                         (item.item_id,),
                     ).fetchone()
                     if existing is not None:
-                        new_summary = item.summary if (item.summary and not existing["summary"]) else existing["summary"]
+                        upgrade_title = bool(
+                            item.title and _has_cyrillic(item.title) and not _has_cyrillic(existing["title"])
+                        )
+                        new_title = item.title if upgrade_title else existing["title"]
+                        new_url = (
+                            item.url
+                            if (upgrade_title or ("/ru/" in item.url and "/ru/" not in existing["url"]))
+                            else existing["url"]
+                        )
+                        new_category = item.category if upgrade_title else existing["category"]
+                        new_summary = (
+                            item.summary
+                            if (
+                                item.summary
+                                and (
+                                    not existing["summary"]
+                                    or (_has_cyrillic(item.summary) and not _has_cyrillic(existing["summary"]))
+                                )
+                            )
+                            else existing["summary"]
+                        )
                         new_pub = (
                             item.published_at
                             if (item.published_at and not existing["published_at"])
@@ -364,14 +398,27 @@ class Storage:
                             if (item.image_url and not existing["image_url"])
                             else existing["image_url"]
                         )
-                        new_body = item.body if (item.body and not existing["body"]) else existing["body"]
+                        new_body = (
+                            item.body
+                            if (
+                                item.body
+                                and (
+                                    not existing["body"]
+                                    or (_has_cyrillic(item.body) and not _has_cyrillic(existing["body"]))
+                                )
+                            )
+                            else existing["body"]
+                        )
                         new_extra = (
                             extra_json
                             if (item.extra_images and (not existing["extra_images"] or existing["extra_images"] == "[]"))
                             else existing["extra_images"]
                         )
                         if (
-                            new_summary != existing["summary"]
+                            new_title != existing["title"]
+                            or new_url != existing["url"]
+                            or new_category != existing["category"]
+                            or new_summary != existing["summary"]
                             or new_pub != existing["published_at"]
                             or new_img != existing["image_url"]
                             or new_body != existing["body"]
@@ -380,10 +427,20 @@ class Storage:
                             self._conn.execute(
                                 """
                                 UPDATE seen_news
-                                SET summary = ?, published_at = ?, image_url = ?, body = ?, extra_images = ?
+                                SET title = ?, url = ?, category = ?, summary = ?, published_at = ?, image_url = ?, body = ?, extra_images = ?
                                 WHERE item_id = ?
                                 """,
-                                (new_summary, new_pub, new_img, new_body, new_extra, item.item_id),
+                                (
+                                    new_title,
+                                    new_url,
+                                    new_category,
+                                    new_summary,
+                                    new_pub,
+                                    new_img,
+                                    new_body,
+                                    new_extra,
+                                    item.item_id,
+                                ),
                             )
         return new_items
 
@@ -418,27 +475,30 @@ class Storage:
 
     # --- Redeem codes ---
 
-    def record_codes(self, codes: Iterable[RedeemCode]) -> list[RedeemCode]:
-        """Upsert active redeem codes and return newly discovered active codes."""
+    def record_codes(self, codes: Iterable[RedeemCode], *, refresh_ranks: bool = False) -> list[RedeemCode]:
+        """Upsert active redeem codes, maintain newest-first source ranking, and return newly discovered active codes."""
+        code_list = list(codes)
         now = _utc_now_iso()
         new_codes: list[RedeemCode] = []
         with self._conn:
-            for item in codes:
+            if refresh_ranks and code_list:
+                self._conn.execute("UPDATE redeem_codes SET source_rank = 9999 WHERE source != 'Manual'")
+            for idx, item in enumerate(code_list):
                 norm_code = item.code.strip().upper()
                 if not norm_code:
                     continue
                 existing = self._conn.execute(
-                    "SELECT code, status, reward FROM redeem_codes WHERE code = ?",
+                    "SELECT code, status, reward, source FROM redeem_codes WHERE code = ?",
                     (norm_code,),
                 ).fetchone()
                 if existing is None:
                     self._conn.execute(
                         """
                         INSERT INTO redeem_codes
-                        (code, reward, source, status, first_seen_at, last_seen_at)
-                        VALUES (?, ?, ?, ?, ?, ?)
+                        (code, reward, source, status, source_rank, first_seen_at, last_seen_at)
+                        VALUES (?, ?, ?, ?, ?, ?, ?)
                         """,
-                        (norm_code, item.reward, item.source, item.status, now, now),
+                        (norm_code, item.reward, item.source, item.status, idx, now, now),
                     )
                     if item.status == "active":
                         new_codes.append(
@@ -452,20 +512,31 @@ class Storage:
                             )
                         )
                 else:
-                    # Update reward if previously generic, and refresh last_seen_at.
+                    # Update reward if previously generic, and refresh rank & last_seen_at.
                     better_reward = (
                         item.reward
                         if item.reward and item.reward.lower() not in {"reward", "in-game reward", "free reward"}
                         else existing["reward"]
                     )
-                    self._conn.execute(
-                        """
-                        UPDATE redeem_codes
-                        SET reward = ?, last_seen_at = ?
-                        WHERE code = ?
-                        """,
-                        (better_reward, now, norm_code),
-                    )
+                    if item.source == "Manual":
+                        self._conn.execute(
+                            """
+                            UPDATE redeem_codes
+                            SET reward = ?, status = 'active', source = 'Manual', source_rank = 0,
+                                first_seen_at = ?, last_seen_at = ?
+                            WHERE code = ?
+                            """,
+                            (better_reward, now, now, norm_code),
+                        )
+                    else:
+                        self._conn.execute(
+                            """
+                            UPDATE redeem_codes
+                            SET reward = ?, source_rank = ?, last_seen_at = ?
+                            WHERE code = ?
+                            """,
+                            (better_reward, idx, now, norm_code),
+                        )
         return new_codes
 
     def mark_code_status(self, code: str, status: str) -> bool:
@@ -477,13 +548,13 @@ class Storage:
             )
         return cur.rowcount > 0
 
-    def get_active_codes(self, limit: int = 20) -> list[RedeemCode]:
+    def get_active_codes(self, limit: int = 2) -> list[RedeemCode]:
         rows = self._conn.execute(
             """
             SELECT code, reward, source, status, first_seen_at, last_seen_at
             FROM redeem_codes
             WHERE status = 'active'
-            ORDER BY first_seen_at DESC
+            ORDER BY source_rank ASC, first_seen_at DESC, rowid ASC
             LIMIT ?
             """,
             (limit,),

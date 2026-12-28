@@ -48,6 +48,9 @@ class Settings:
     extra_rss_feeds: list[str] = field(default_factory=list)
     default_chat_id: int | None = None
     health_port: int | None = None
+    max_redeem_codes: int = 2
+    max_picture_news: int = 2
+    news_language: str = "ru"
 
     @classmethod
     def from_env(cls, env_file: str | Path | None = None) -> "Settings":
@@ -69,6 +72,9 @@ class Settings:
         reset_minute = _int_env("RESET_UTC_MINUTE", 0)
         weekly_weekday = _int_env("WEEKLY_RESET_WEEKDAY", 3)
         reminder_before = max(0, _int_env("RESET_REMINDER_BEFORE_MINUTES", 30))
+        max_redeem_codes = max(1, _int_env("MAX_REDEEM_CODES", 2))
+        max_picture_news = max(1, _int_env("MAX_PICTURE_NEWS", 2))
+        news_language = (os.getenv("NEWS_LANGUAGE", "ru").strip().lower() or "ru")
 
         if not (0 <= reset_hour <= 23):
             raise ValueError(f"RESET_UTC_HOUR must be 0-23, got {reset_hour}")
@@ -90,4 +96,7 @@ class Settings:
             extra_rss_feeds=_list_env("EXTRA_RSS_FEEDS"),
             default_chat_id=_optional_int_env("DEFAULT_CHAT_ID"),
             health_port=_optional_int_env("PORT") or _optional_int_env("HEALTH_PORT"),
+            max_redeem_codes=max_redeem_codes,
+            max_picture_news=max_picture_news,
+            news_language=news_language,
         )

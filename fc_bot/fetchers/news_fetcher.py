@@ -17,6 +17,9 @@ from fc_bot.models import NewsItem
 logger = logging.getLogger(__name__)
 
 EA_NEWS_URL = "https://www.ea.com/games/ea-sports-fc/fc-mobile/news"
+EA_NEWS_URL_RU = "https://www.ea.com/ru/games/ea-sports-fc/fc-mobile/news"
+GOOGLE_TRANSLATE_URL = "https://translate.googleapis.com/translate_a/single"
+RU_ACCEPT_LANGUAGE = "ru-RU,ru;q=0.9,en-US;q=0.7,en;q=0.5"
 GOOGLE_NEWS_RSS_URL = (
     "https://news.google.com/rss/search?"
     "q=%22FC+Mobile%22+(update+OR+%22patch+notes%22+OR+%22pitch+notes%22+OR+event+OR+%22redeem%22)"
@@ -33,6 +36,13 @@ _PATCH_KEYWORDS = (
     "changelog",
     "hotfix",
     "update ",
+    "полевые заметки",
+    "заметки об обновлен",
+    "обновления игры",
+    "обновлени",
+    "патч",
+    "исправлени",
+    "техработ",
 )
 _EVENT_KEYWORDS = (
     "event",
@@ -50,6 +60,17 @@ _EVENT_KEYWORDS = (
     "icon",
     "heroes",
     "fest",
+    "событи",
+    "испытани",
+    "команда года",
+    "команда сезона",
+    "зимн",
+    "лига чемпионов",
+    "кумир",
+    "геро",
+    "звездный абонемент",
+    "кампани",
+    "пятерк",
 )
 _FC_MOBILE_KEYWORDS = ("fc mobile", "eafc mobile", "easfcmobile", "fut mobile")
 
@@ -70,6 +91,19 @@ _BOILERPLATE_PHRASES = (
     "view all news",
     "sign up today to receive",
     "electronic arts inc.",
+    "настройки файлов cookie",
+    "пользовательское соглашение",
+    "политика конфиденциальности",
+    "условия использования",
+    "загрузите в app store",
+    "скачать в app store",
+    "доступно в google play",
+    "подпишитесь на ea",
+    "связанные новости",
+    "последние новости",
+    "свежие новости",
+    "смотреть все новости",
+    "присоединяйтесь к обсуждению",
 )
 
 _IMAGE_SKIP_KEYWORDS = (
@@ -95,10 +129,68 @@ _MONTH_DATE_RE = re.compile(
     re.IGNORECASE,
 )
 
+_RU_MONTHS = {
+    "январ": 1,
+    "янв": 1,
+    "феврал": 2,
+    "фев": 2,
+    "март": 3,
+    "мар": 3,
+    "апрел": 4,
+    "апр": 4,
+    "май": 5,
+    "мая": 5,
+    "июн": 6,
+    "июл": 7,
+    "август": 8,
+    "авг": 8,
+    "сентябр": 9,
+    "сент": 9,
+    "сен": 9,
+    "октябр": 10,
+    "окт": 10,
+    "ноябр": 11,
+    "ноя": 11,
+    "декабр": 12,
+    "дек": 12,
+}
+
+_RU_MONTH_DATE_RE = re.compile(
+    r"\b(\d{1,2})\s+("
+    r"января|январь|янв\.?|"
+    r"февраля|февраль|фев\.?|"
+    r"марта|март|мар\.?|"
+    r"апреля|апрель|апр\.?|"
+    r"мая|май|"
+    r"июня|июнь|июн\.?|"
+    r"июля|июль|июл\.?|"
+    r"августа|август|авг\.?|"
+    r"сентября|сентябрь|сент\.?|сен\.?|"
+    r"октября|октябрь|окт\.?|"
+    r"ноября|ноябрь|ноя\.?|"
+    r"декабря|декабрь|дек\.?"
+    r")\s+(\d{4})(?:\s*г\.?(?!\w)|\b)",
+    re.IGNORECASE,
+)
+
+_EA_LOCALE_PREFIX_RE = re.compile(r"^/[a-z]{2}(?:-[a-z]{2})?(?=/games/)", re.IGNORECASE)
+_CYRILLIC_RE = re.compile(r"[А-Яа-яЁё]")
+
+
+def has_cyrillic(text: str) -> bool:
+    return bool(_CYRILLIC_RE.search(text or ""))
+
 
 def make_item_id(url: str, title: str = "") -> str:
     parsed = urlparse(url.strip())
-    canonical = f"{parsed.netloc.lower()}{parsed.path.rstrip('/')}" if parsed.netloc else title.strip().lower()
+    if parsed.netloc:
+        netloc = parsed.netloc.lower()
+        path = parsed.path.rstrip("/")
+        if netloc.endswith("ea.com"):
+            path = _EA_LOCALE_PREFIX_RE.sub("", path)
+        canonical = f"{netloc}{path}"
+    else:
+        canonical = title.strip().lower()
     if not canonical:
         canonical = title.strip().lower()
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:20]
@@ -154,7 +246,7 @@ def _is_usable_article_image(url: str) -> bool:
 
 
 def normalize_date_str(raw: str) -> str:
-    """Normalize ISO timestamps or 'December 17, 2026' strings to YYYY-MM-DD."""
+    """Normalize ISO timestamps, English dates ('December 17, 2026'), or Russian dates ('17 декабря 2026 г.') to YYYY-MM-DD."""
     text = (raw or "").strip()
     if not text:
         return ""
@@ -170,6 +262,21 @@ def normalize_date_str(raw: str) -> str:
                 return dt.strftime("%Y-%m-%d")
             except ValueError:
                 continue
+    ru_m = _RU_MONTH_DATE_RE.search(text)
+    if ru_m:
+        day_num = int(ru_m.group(1))
+        month_raw = ru_m.group(2).lower().rstrip(".")
+        year_num = int(ru_m.group(3))
+        month_num = None
+        for prefix, num in _RU_MONTHS.items():
+            if month_raw.startswith(prefix):
+                month_num = num
+                break
+        if month_num is not None:
+            try:
+                return datetime(year_num, month_num, day_num).strftime("%Y-%m-%d")
+            except ValueError:
+                pass
     return ""
 
 
@@ -340,10 +447,16 @@ def parse_ea_news_html(html_text: str, base_url: str = "https://www.ea.com") -> 
         if not published and container is not None:
             published = normalize_date_str(container.get_text(" ", strip=True))
 
-        # Remove leading "News Article <Date>" prefix if anchor text had no heading element
+        # Remove leading "News Article <Date>" / Russian eyebrow prefixes if anchor had no heading element
         if not heading and published:
-            cleaned = re.sub(r"^News Article\s+", "", title, flags=re.IGNORECASE)
-            cleaned = _MONTH_DATE_RE.sub("", cleaned).strip(" -|•")
+            cleaned = re.sub(
+                r"^(?:News Article|Game Updates?|Новостная статья|Обновления игры|Полевые заметки)\s+",
+                "",
+                title,
+                flags=re.IGNORECASE,
+            )
+            cleaned = _MONTH_DATE_RE.sub("", cleaned)
+            cleaned = _RU_MONTH_DATE_RE.sub("", cleaned).strip(" .-|•")
             if len(cleaned) >= 6:
                 title = cleaned
 
@@ -569,12 +682,96 @@ def parse_rss_feed(
     return items
 
 
+def _split_for_translation(text: str, max_chars: int = 1200) -> list[str]:
+    """Split text into chunks <= max_chars while preserving paragraph breaks."""
+    blocks = [b.strip() for b in text.split("\n\n") if b.strip()]
+    if not blocks:
+        return []
+    chunks: list[str] = []
+    current = ""
+    for block in blocks:
+        if len(block) > max_chars:
+            if current:
+                chunks.append(current)
+                current = ""
+            remaining = block
+            while len(remaining) > max_chars:
+                cut = remaining[:max_chars].rsplit(" ", 1)[0].strip()
+                if not cut:
+                    cut = remaining[:max_chars]
+                chunks.append(cut)
+                remaining = remaining[len(cut) :].strip()
+            if remaining:
+                current = remaining
+            continue
+        candidate = f"{current}\n\n{block}" if current else block
+        if len(candidate) <= max_chars:
+            current = candidate
+        else:
+            if current:
+                chunks.append(current)
+            current = block
+    if current:
+        chunks.append(current)
+    return chunks
+
+
+async def translate_text_to_russian(client, text: str) -> str:
+    """Translate non-Russian text to Russian via Google Translate with graceful fallback to original text."""
+    clean = (text or "").strip()
+    if not clean or has_cyrillic(clean):
+        return clean
+
+    chunks = _split_for_translation(clean, max_chars=1200)
+    if not chunks:
+        return clean
+
+    translated_chunks: list[str] = []
+    for chunk in chunks:
+        try:
+            resp = await client.post(
+                GOOGLE_TRANSLATE_URL,
+                params={"client": "gtx", "sl": "auto", "tl": "ru", "dt": "t"},
+                data={"q": chunk},
+                timeout=10.0,
+            )
+            resp.raise_for_status()
+            payload = resp.json()
+            if isinstance(payload, list) and payload and isinstance(payload[0], list):
+                out = "".join(
+                    str(seg[0]) for seg in payload[0] if isinstance(seg, list) and seg and seg[0] is not None
+                ).strip()
+                if out:
+                    out = re.sub(r"(?m)^#\s*#\s*", "## ", out)
+                    translated_chunks.append(out)
+                    continue
+        except Exception as exc:
+            logger.debug("Russian translation fallback failed: %s", exc)
+        translated_chunks.append(chunk)
+
+    return "\n\n".join(translated_chunks).strip() or clean
+
+
 class NewsFetcher:
     """Fetches FC Mobile picture news, patch notes, and live events with full in-app readable content."""
 
-    def __init__(self, extra_rss_feeds: list[str] | None = None, *, enrich_limit: int = 12) -> None:
+    def __init__(
+        self,
+        extra_rss_feeds: list[str] | None = None,
+        *,
+        enrich_limit: int = 4,
+        prefer_russian: bool = True,
+        translate_to_russian: bool = True,
+    ) -> None:
         self.extra_rss_feeds = extra_rss_feeds or []
         self.enrich_limit = enrich_limit
+        self.prefer_russian = prefer_russian
+        self.translate_to_russian = translate_to_russian
+
+    def _lang_headers(self) -> dict[str, str]:
+        if self.prefer_russian:
+            return {"Accept-Language": RU_ACCEPT_LANGUAGE}
+        return {}
 
     async def fetch_all(self) -> list[NewsItem]:
         async with build_async_client() as client:
@@ -608,13 +805,18 @@ class NewsFetcher:
                     seen_titles.add(norm_title)
                     merged.append(item)
 
-            # Enrich top articles with full readable body text, images, and publish dates
+            # Enrich (and localize to Russian if preferred) top articles
             to_enrich = merged[: self.enrich_limit]
             rest = merged[self.enrich_limit :]
-            sem = asyncio.Semaphore(5)
+            sem = asyncio.Semaphore(4)
 
             async def _enrich_one(item: NewsItem) -> NewsItem:
-                if item.image_url and item.body and item.summary:
+                needs_translation = self.prefer_russian and self.translate_to_russian and (
+                    not has_cyrillic(item.title)
+                    or (item.summary and not has_cyrillic(item.summary))
+                    or (item.body and not has_cyrillic(item.body))
+                )
+                if item.image_url and item.body and item.summary and not needs_translation:
                     return item
                 async with sem:
                     return await self._enrich_article(client, item)
@@ -623,41 +825,63 @@ class NewsFetcher:
             return [*enriched, *rest]
 
     async def _enrich_article(self, client, item: NewsItem) -> NewsItem:
+        title = item.title
+        image_url = item.image_url
+        summary = item.summary
+        published_at = item.published_at
+        body = item.body
+        extra_images = item.extra_images
+
         try:
-            resp = await client.get(item.url)
+            resp = await client.get(item.url, headers=self._lang_headers())
             resp.raise_for_status()
-            details = parse_article_html(resp.text, base_url=item.url)
-            image_url = item.image_url or str(details["image_url"] or "")
-            summary = item.summary or str(details["summary"] or "")
-            published_at = item.published_at or str(details["published_at"] or "")
-            body = str(details["body"] or item.body or "")
-            extra_images = tuple(details["extra_images"]) if details["extra_images"] else item.extra_images
-            return NewsItem(
-                item_id=item.item_id,
-                title=item.title,
-                url=item.url,
-                category=classify_news(item.title, summary, official=(item.source == "EA Official")),
-                source=item.source,
-                summary=summary,
-                published_at=published_at,
-                image_url=image_url,
-                body=body,
-                extra_images=extra_images,
-            )
+            details = parse_article_html(resp.text, base_url=str(resp.url))
+            image_url = image_url or str(details["image_url"] or "")
+            summary = summary or str(details["summary"] or "")
+            published_at = published_at or str(details["published_at"] or "")
+            body = str(details["body"] or body or "")
+            extra_images = tuple(details["extra_images"]) if details["extra_images"] else extra_images
         except Exception as exc:
             logger.debug("Could not enrich article %s: %s", item.url, exc)
-            return item
+
+        category = classify_news(title, summary, official=(item.source == "EA Official"))
+
+        if self.prefer_russian and self.translate_to_russian:
+            if title and not has_cyrillic(title):
+                title = await translate_text_to_russian(client, title)
+            if summary and not has_cyrillic(summary):
+                summary = await translate_text_to_russian(client, summary)
+            if body and not has_cyrillic(body):
+                body = await translate_text_to_russian(client, body)
+
+        return NewsItem(
+            item_id=item.item_id,
+            title=title,
+            url=item.url,
+            category=category,
+            source=item.source,
+            summary=summary,
+            published_at=published_at,
+            image_url=image_url,
+            body=body,
+            extra_images=extra_images,
+        )
 
     async def _fetch_ea_official(self, client) -> list[NewsItem]:
-        try:
-            resp = await client.get(EA_NEWS_URL)
-            resp.raise_for_status()
-            items = parse_ea_news_html(resp.text)
-            logger.info("Fetched %d items from EA Official news page", len(items))
-            return items
-        except Exception as exc:
-            logger.warning("Failed to fetch EA Official news page: %s", exc)
-            return []
+        urls = [EA_NEWS_URL_RU, EA_NEWS_URL] if self.prefer_russian else [EA_NEWS_URL]
+        headers = self._lang_headers()
+        for idx, target_url in enumerate(urls):
+            try:
+                req_headers = headers if (idx == 0 and self.prefer_russian) else {}
+                resp = await client.get(target_url, headers=req_headers)
+                resp.raise_for_status()
+                items = parse_ea_news_html(resp.text, base_url=str(resp.url))
+                if items:
+                    logger.info("Fetched %d items from EA Official news page (%s)", len(items), target_url)
+                    return items
+            except Exception as exc:
+                logger.warning("Failed to fetch EA Official news page (%s): %s", target_url, exc)
+        return []
 
     async def _fetch_rss(
         self,
