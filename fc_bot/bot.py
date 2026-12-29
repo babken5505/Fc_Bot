@@ -147,7 +147,7 @@ class FCMobileBot:
         await app.bot.set_my_commands(
             [
                 BotCommand("start", "Subscribe & open main menu"),
-                BotCommand("news", "Upcoming next-week players (e.g. Winter Wonders Week 3)"),
+                BotCommand("news", "Upcoming players & next-season changes (pictures)"),
                 BotCommand("players", "Latest event 122-124 cards, shard costs & stats"),
                 BotCommand("shards", "Full latest event 122-124 shard cost list"),
                 BotCommand("codes", "Latest 2 active FC Mobile redeem codes"),
@@ -317,31 +317,44 @@ class FCMobileBot:
 
         await self._safe_send(context, chat_id, text, reply_markup=reply_markup, disable_web_page_preview=True)
 
+    def _select_balanced_picture_news(self, limit: int) -> list[NewsItem]:
+        """Return newest picture news across Upcoming Players + Season Changes (at least 1 of each when available)."""
+        allowed = ("Upcoming Players", "Season Changes")
+        if limit <= 1:
+            return self.storage.get_recent_news(limit=limit, with_image_only=True, categories=allowed)
+
+        selected: list[NewsItem] = []
+        seen_ids: set[str] = set()
+        for cat in allowed:
+            top_cat = self.storage.get_recent_news(limit=1, with_image_only=True, category=cat)
+            for it in top_cat:
+                if it.item_id not in seen_ids:
+                    seen_ids.add(it.item_id)
+                    selected.append(it)
+
+        if len(selected) < limit:
+            more = self.storage.get_recent_news(limit=limit * 2, with_image_only=True, categories=allowed)
+            for it in more:
+                if it.item_id not in seen_ids:
+                    seen_ids.add(it.item_id)
+                    selected.append(it)
+                    if len(selected) >= limit:
+                        break
+
+        selected.sort(key=lambda it: it.published_at or "", reverse=True)
+        return selected[:limit]
+
     async def _load_picture_news(self, limit: int | None = None, *, force_refresh: bool = False) -> list[NewsItem]:
         lim = limit if limit is not None else self.settings.max_picture_news
         items: list[NewsItem] = []
         if not force_refresh:
-            items = self.storage.get_recent_news(
-                limit=lim,
-                with_image_only=True,
-                category="Upcoming Players",
-            )
+            items = self._select_balanced_picture_news(lim)
         if force_refresh or not items:
             fetched = await self.news_fetcher.fetch_all()
             if fetched:
                 self.storage.record_news(fetched)
                 self.storage.set_meta("news_seeded", "1")
-            items = self.storage.get_recent_news(
-                limit=lim,
-                with_image_only=True,
-                category="Upcoming Players",
-            )
-            if not items:
-                items = self.storage.get_recent_news(
-                    limit=lim,
-                    with_image_only=False,
-                    category="Upcoming Players",
-                )
+            items = self._select_balanced_picture_news(lim)
         return items
 
     async def _send_news_browser_card(

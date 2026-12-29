@@ -19,6 +19,7 @@ OFFICIAL_REDEEM_URL = "https://redeem.fcm.ea.com"
 
 CATEGORY_EMOJI = {
     "Upcoming Players": "🔮",
+    "Season Changes": "⚡",
     "Patch Notes": "🛠️",
     "Live Event": "🏆",
     "Official News": "📰",
@@ -44,44 +45,36 @@ def _truncate_text(text: str, max_len: int) -> str:
 
 
 def _extract_caption_preview(item: NewsItem, max_chars: int) -> tuple[str, bool]:
-    """Build a readable plain-text preview for a photo caption and report whether more body text exists."""
-    parts: list[str] = []
-    seen_norm: set[str] = set()
+    """Build a short, bullet-only preview (no long prose) for a photo caption."""
+    bullet_lines = [
+        line.strip()
+        for line in (item.body or "").splitlines()
+        if line.strip().startswith("• ")
+    ]
+    if bullet_lines:
+        kept: list[str] = []
+        for line in bullet_lines[:8]:
+            candidate = "\n".join([*kept, line])
+            if len(candidate) > max_chars:
+                break
+            kept.append(line)
+        if kept:
+            return "\n".join(kept), False
 
     if item.summary:
-        s = item.summary.strip()
-        parts.append(s)
-        seen_norm.add(re.sub(r"\W+", "", s.lower())[:60])
+        return _truncate_text(item.summary.strip(), min(max_chars, 260)), False
 
-    body_blocks = [b.strip() for b in item.body.split("\n\n") if b.strip()] if item.body else []
-    extra_body_blocks = 0
-    for block in body_blocks:
-        if block.startswith("## "):
-            continue
-        norm = re.sub(r"\W+", "", block.lower())[:60]
-        if norm and norm in seen_norm:
-            continue
-        seen_norm.add(norm)
-        parts.append(block)
-        extra_body_blocks += 1
-        if len("\n\n".join(parts)) >= max_chars + 80:
-            break
-
-    combined = "\n\n".join(parts).strip()
-    if not combined:
-        return "", False
-
-    truncated = len(combined) > max_chars or len(body_blocks) > extra_body_blocks + 1
-    if len(combined) > max_chars:
-        combined = _truncate_text(combined, max_chars)
-    return combined, truncated
+    body_blocks = [b.strip() for b in (item.body or "").split("\n\n") if b.strip() and not b.strip().startswith("## ")]
+    if body_blocks:
+        return _truncate_text(body_blocks[0], min(max_chars, 260)), False
+    return "", False
 
 
 def main_menu_keyboard() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         [
             [
-                InlineKeyboardButton("🔮 Upcoming Players", callback_data="menu:news"),
+                InlineKeyboardButton("🔮 Upcoming & Changes", callback_data="menu:news"),
                 InlineKeyboardButton("⚽ New Players", callback_data="menu:players"),
             ],
             [
@@ -117,7 +110,7 @@ def settings_keyboard(sub: Subscriber) -> InlineKeyboardMarkup:
         [
             [
                 InlineKeyboardButton(
-                    f"🔮 Upcoming Players Alerts: {icon(sub.news_enabled)}",
+                    f"🔮 Upcoming & Season Alerts: {icon(sub.news_enabled)}",
                     callback_data="toggle:news",
                 )
             ],
@@ -158,18 +151,15 @@ def news_browser_keyboard(item: NewsItem, *, index: int, total: int) -> InlineKe
             ]
         )
 
-    reader_row: list[InlineKeyboardButton] = []
-    if item.body:
-        reader_row.append(InlineKeyboardButton("📖 Read Full Story", callback_data=f"news:full:{item.item_id}"))
     if item.extra_images:
-        reader_row.append(
-            InlineKeyboardButton(
-                f"🖼️ More Photos ({len(item.extra_images)})",
-                callback_data=f"news:photos:{item.item_id}",
-            )
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    f"🖼️ All Photos ({len(item.extra_images)})",
+                    callback_data=f"news:photos:{item.item_id}",
+                )
+            ]
         )
-    if reader_row:
-        rows.append(reader_row)
 
     rows.append(
         [
@@ -182,19 +172,16 @@ def news_browser_keyboard(item: NewsItem, *, index: int, total: int) -> InlineKe
 
 def news_alert_keyboard(item: NewsItem) -> InlineKeyboardMarkup:
     rows: list[list[InlineKeyboardButton]] = []
-    reader_row: list[InlineKeyboardButton] = []
-    if item.body:
-        reader_row.append(InlineKeyboardButton("📖 Read Full Story", callback_data=f"news:full:{item.item_id}"))
     if item.extra_images:
-        reader_row.append(
-            InlineKeyboardButton(
-                f"🖼️ More Photos ({len(item.extra_images)})",
-                callback_data=f"news:photos:{item.item_id}",
-            )
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    f"🖼️ All Photos ({len(item.extra_images)})",
+                    callback_data=f"news:photos:{item.item_id}",
+                )
+            ]
         )
-    if reader_row:
-        rows.append(reader_row)
-    rows.append([InlineKeyboardButton("🔮 Browse Upcoming Players", callback_data="menu:news")])
+    rows.append([InlineKeyboardButton("🔮 Browse Upcoming & Changes", callback_data="menu:news")])
     return InlineKeyboardMarkup(rows)
 
 
@@ -476,7 +463,7 @@ def format_welcome_message() -> str:
     return (
         "⚽ <b>Welcome to FC Mobile Info Bot!</b>\n\n"
         "You are now subscribed to automatic alerts for:\n"
-        "• 🔮 <b>Upcoming Next-Week Players News</b> — leaks, predictions &amp; drafts (e.g. Winter Wonders Week 3)\n"
+        "• 🔮 <b>Upcoming Players &amp; Next-Season Changes</b> — pictures + short bullets (no long text)\n"
         "• ⚽ <b>New Players Chapter (from RenderZ)</b> — card pics, OVR &amp; full stats\n"
         "• 🎁 <b>Active Redeem Codes &amp; Free Rewards</b>\n"
         "• ⏰ <b>Daily &amp; Weekly Reset + Event Countdown Reminders</b>\n\n"
@@ -487,7 +474,7 @@ def format_welcome_message() -> str:
 def format_help_message() -> str:
     return (
         "⚽ <b>FC Mobile Bot Commands</b>\n\n"
-        "🔮 /news — Upcoming next-week players news (e.g. Winter Wonders Week 3)\n"
+        "🔮 /news — Upcoming next-week players &amp; next-season changes (pictures + short list)\n"
         "⚽ /players — Latest Event 122–124 OVR cards, shard costs &amp; stats (RenderZ)\n"
         "💎 /shards — Full latest event 122–124 OVR player list with Star Shard costs\n"
         "🎁 /codes — Latest 2 active FC Mobile redeem codes (tap to copy)\n"
@@ -509,7 +496,7 @@ def format_news_card_caption(
     index: int | None = None,
     total: int | None = None,
 ) -> str:
-    """Format a Telegram photo caption (<= 1024 chars) readable in-app with no external website required."""
+    """Format a concise picture-news caption (<= 1024 chars) with short bullets and no long prose."""
     emoji = CATEGORY_EMOJI.get(item.category, "📰")
     counter = f"  •  <b>{index + 1}/{total}</b>" if (index is not None and total is not None) else ""
     header_lines = [
@@ -524,27 +511,20 @@ def format_news_card_caption(
     header_lines.append(f"<i>{' • '.join(meta_parts)}</i>")
     header = "\n".join(header_lines)
 
-    footer_hint = "\n\n<i>Tap 📖 Read Full Story below to read everything here.</i>"
-    # Reserve budget for header, footer, and HTML escaping expansion
-    available_plain = max(120, CAPTION_MAX_CHARS - len(header) - len(footer_hint) - 60)
-    preview, has_more = _extract_caption_preview(item, available_plain)
+    available_plain = max(120, CAPTION_MAX_CHARS - len(header) - 40)
+    preview, _ = _extract_caption_preview(item, available_plain)
 
     parts = [header]
     if preview:
         escaped_preview = esc(preview)
-        # Double-check rendered HTML length stays strictly within Telegram's 1024-char caption limit
-        max_escaped = CAPTION_MAX_CHARS - len(header) - (len(footer_hint) if has_more else 0) - 8
+        max_escaped = CAPTION_MAX_CHARS - len(header) - 8
         if len(escaped_preview) > max_escaped:
-            # Trim plain text further and re-escape cleanly
             ratio = max_escaped / max(1, len(escaped_preview))
             preview = _truncate_text(preview, max(80, int(len(preview) * ratio) - 10))
             escaped_preview = esc(preview)
         parts.append(escaped_preview)
 
-    caption = "\n\n".join(parts)
-    if has_more and item.body and len(caption) + len(footer_hint) <= 1020:
-        caption += footer_hint
-    return caption
+    return "\n\n".join(parts)
 
 
 def format_news_alert(item: NewsItem) -> str:

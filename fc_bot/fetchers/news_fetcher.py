@@ -64,6 +64,54 @@ _UPCOMING_PLAYER_CONTEXT_KEYWORDS = (
     "драфт",
 )
 
+_SEASON_CHANGE_TITLE_KEYWORDS = (
+    "new beta",
+    "limited beta",
+    "beta feature",
+    "beta leak",
+    "playstyle",
+    "next season",
+    "new season",
+    "season reset",
+    "season update",
+    "season change",
+    "fc mobile 27 update",
+    "fc mobile 28 update",
+    "patch note",
+    "pitch note",
+    "gameplay update",
+    "gameplay change",
+    "title update",
+    "deep dive",
+    "new mode",
+    "elite rank up",
+    "новый сезон",
+    "следующий сезон",
+    "бета",
+    "стили игры",
+    "полевые заметки",
+    "обновление геймплея",
+    "обновления игры",
+    "патч",
+)
+
+_SEASON_CHANGE_EXCLUDE_KEYWORDS = (
+    "trivia",
+    "guide",
+    "pro tips",
+    "pros & cons",
+    "pros and cons",
+    "card review",
+    "player review",
+    "how to ",
+    "redeem code",
+    "active codes",
+    "winter market",
+    "winter sale",
+    "reward calendar",
+    "vote now",
+)
+
 _UPCOMING_EXCLUDE_TITLE_KEYWORDS = (
     "trivia",
     "event guide",
@@ -110,6 +158,7 @@ _NON_PLAYER_SECTION_HEADINGS = (
     "market price",
     "extra time",
     "new year countdown",
+    "new year 2027 gifts",
     "mystery event",
     "google play",
     "quick status",
@@ -119,12 +168,17 @@ _NON_PLAYER_SECTION_HEADINGS = (
     "faq",
     "conclusion",
     "final thoughts",
+    "stellar:",
+    "capricorn",
+    "playstyle twist",
 )
 
 _GREETING_LINE_RE = re.compile(
     r"^(?:what\s+is\s+up|hey\s+believers|welcome\s+back|hello\s+believers)\b",
     re.IGNORECASE,
 )
+
+_QUOTE_LINE_RE = re.compile(r'^[“"«]|—\s*@')
 
 _PATCH_KEYWORDS = (
     "patch note",
@@ -337,12 +391,37 @@ def is_upcoming_players_news(title: str, summary: str = "") -> bool:
     return False
 
 
+def is_season_change_news(title: str, summary: str = "") -> bool:
+    """Return True for news about next-season or core gameplay/feature changes (Beta, PlayStyles, Patch Notes, etc.)."""
+    clean_title = (title or "").strip().lower()
+    if not clean_title:
+        return False
+    if any(kw in clean_title for kw in _SEASON_CHANGE_EXCLUDE_KEYWORDS):
+        return False
+    return any(kw in clean_title for kw in _SEASON_CHANGE_TITLE_KEYWORDS)
+
+
+def is_relevant_news(title: str, summary: str = "") -> bool:
+    """Return True for upcoming next-week players OR next-season/gameplay changes."""
+    return is_upcoming_players_news(title, summary) or is_season_change_news(title, summary)
+
+
+def relevant_news_category(title: str, summary: str = "") -> str:
+    if is_upcoming_players_news(title, summary):
+        return "Upcoming Players"
+    if is_season_change_news(title, summary):
+        return "Season Changes"
+    return ""
+
+
 def classify_news(title: str, summary: str = "", *, official: bool = False) -> str:
     if not official and is_upcoming_players_news(title, summary):
         return "Upcoming Players"
     haystack = f"{title} {summary}".lower()
     if any(kw in haystack for kw in _PATCH_KEYWORDS):
         return "Patch Notes"
+    if not official and is_season_change_news(title, summary):
+        return "Season Changes"
     if any(kw in haystack for kw in _EVENT_KEYWORDS):
         return "Live Event"
     return "Official News" if official else "Community News"
@@ -632,7 +711,17 @@ def _is_non_player_section_heading(text: str) -> bool:
     return any(kw in low for kw in _NON_PLAYER_SECTION_HEADINGS)
 
 
-def _format_html_table_rows(table: Tag) -> list[str]:
+def _shorten_bullet(text: str, max_len: int = 96) -> str:
+    clean = re.sub(r"\s+", " ", (text or "")).strip()
+    if len(clean) <= max_len:
+        return clean
+    cut = clean[: max_len - 1].rsplit(" ", 1)[0].rstrip(" ,;:-—|(")
+    if not cut:
+        cut = clean[: max_len - 1].rstrip()
+    return cut + "…"
+
+
+def _format_html_table_rows(table: Tag, *, compact: bool = False) -> list[str]:
     """Convert an HTML table of upcoming players into readable bullet lines."""
     rows: list[str] = []
     for row_idx, tr in enumerate(table.find_all("tr")):
@@ -650,8 +739,139 @@ def _format_html_table_rows(table: Tag) -> list[str]:
             )
         ):
             continue
-        rows.append("• " + " | ".join(cells))
+        if compact:
+            # Trim overly verbose final-column notes (e.g. PlayStyle icon commentary) to keep bullets short
+            cleaned_cells: list[str] = []
+            for idx, cell in enumerate(cells):
+                if idx == len(cells) - 1 and len(cell) > 48:
+                    # Keep shards info if present at end of a long note
+                    shard_m = re.search(r"\(([\d,]+\s*Shards?)\)", cell, re.IGNORECASE)
+                    prefix = cell.split("—", 1)[0].strip() if "—" in cell else _shorten_bullet(cell, 44)
+                    cell = f"{prefix} ({shard_m.group(1)})" if shard_m and shard_m.group(1) not in prefix else _shorten_bullet(prefix, 48)
+                cleaned_cells.append(cell)
+            rows.append("• " + _shorten_bullet(" | ".join(cleaned_cells), 96))
+        else:
+            rows.append("• " + " | ".join(cells))
     return rows
+
+
+def _extract_player_key_from_bullet(line: str) -> str:
+    """Return a normalized player name key if a table bullet contains a player name + OVR, for deduplication."""
+    raw = line.lstrip("• ").strip()
+    parts = [p.strip() for p in raw.split("|")]
+    if len(parts) < 2:
+        return ""
+    # Find the cell containing an OVR (e.g. '124 GK' or '124') and take the adjacent player name cell
+    for idx, part in enumerate(parts):
+        if re.search(r"\b1[0-3]\d\b", part):
+            name_cell = parts[idx - 1] if idx > 0 else ""
+            if name_cell and not re.match(r"^(?:draft|box|week)\b", name_cell, re.IGNORECASE):
+                return re.sub(r"\W+", "", name_cell.lower())
+    return ""
+
+
+def _extract_short_highlights_and_images(
+    root: Tag,
+    *,
+    base_url: str,
+    existing_image_url: str = "",
+    max_bullets: int = 8,
+) -> tuple[str, list[str], str]:
+    """Extract ONLY short, scannable bullet points (no long prose) and relevant images."""
+    root_copy = BeautifulSoup(str(root), "html.parser")
+    for noisy in root_copy.find_all(["nav", "footer", "aside", "script", "style", "noscript", "form", "button"]):
+        noisy.decompose()
+
+    image_url = existing_image_url
+    seen_imgs: set[str] = {image_url} if image_url else set()
+    extra_images: list[str] = []
+
+    table_bullets: list[str] = []
+    list_bullets: list[str] = []
+    heading_fallbacks: list[str] = []
+    seen_norm: set[str] = set()
+    seen_players: set[str] = set()
+    skip_section = False
+
+    for el in root_copy.find_all(["h2", "h3", "table", "li", "img"]):
+        if el.name == "h2":
+            text = _strip_html(el.get_text(" ", strip=True))
+            if _is_non_player_section_heading(text):
+                skip_section = True
+                continue
+            skip_section = False
+            if 6 <= len(text) <= 95 and not any(p in text.lower() for p in _BOILERPLATE_PHRASES):
+                heading_fallbacks.append(f"• {_shorten_bullet(text, 90)}")
+            continue
+
+        if el.name == "h3":
+            text = _strip_html(el.get_text(" ", strip=True))
+            if _is_non_player_section_heading(text):
+                skip_section = True
+                continue
+            continue
+
+        if skip_section:
+            continue
+
+        if el.name == "img":
+            raw_src = el.get("src") or el.get("data-src") or ""
+            cand = normalize_image_url(str(raw_src), base_url)
+            if not _is_usable_article_image(cand) or cand in seen_imgs:
+                continue
+            seen_imgs.add(cand)
+            if not image_url:
+                image_url = cand
+            elif len(extra_images) < 5:
+                extra_images.append(cand)
+            continue
+
+        if el.name == "table":
+            for line in _format_html_table_rows(el, compact=True):
+                norm = re.sub(r"\W+", "", line.lower())
+                if not norm or norm in seen_norm:
+                    continue
+                pkey = _extract_player_key_from_bullet(line)
+                if pkey and pkey in seen_players:
+                    continue
+                seen_norm.add(norm)
+                if pkey:
+                    seen_players.add(pkey)
+                table_bullets.append(line)
+            continue
+
+        if el.name == "li":
+            if el.find_parent("table") is not None:
+                continue
+            text = _strip_html(el.get_text(" ", strip=True))
+            if len(text) < 12 or _GREETING_LINE_RE.match(text) or _QUOTE_LINE_RE.search(text):
+                continue
+            lower = text.lower()
+            if any(phrase in lower for phrase in _BOILERPLATE_PHRASES):
+                continue
+            if any(skip in lower for skip in ("redeem code", "check our ", "watch our ", "claim rewards on our")):
+                continue
+            short_line = f"• {_shorten_bullet(text, 94)}"
+            norm = re.sub(r"\W+", "", short_line.lower())
+            if norm and norm not in seen_norm:
+                seen_norm.add(norm)
+                list_bullets.append(short_line)
+
+    # Combine concisely: prioritize structured player tables, then key change bullets, then headings
+    chosen: list[str] = []
+    for line in table_bullets:
+        chosen.append(line)
+        if len(chosen) >= max_bullets:
+            break
+    if len(chosen) < max_bullets:
+        for line in list_bullets:
+            chosen.append(line)
+            if len(chosen) >= max_bullets:
+                break
+    if not chosen:
+        chosen = heading_fallbacks[:max_bullets]
+
+    return "\n".join(chosen), extra_images, image_url
 
 
 def _extract_content_blocks_and_images(
@@ -797,18 +1017,25 @@ def parse_article_html(
     extra_images: list[str] = []
 
     if root is not None:
-        body_text, extra_images, image_url = _extract_content_blocks_and_images(
-            root,
-            base_url=base_url,
-            existing_image_url=image_url,
-            page_title=_meta("og:title"),
-            upcoming_players_only=upcoming_players_only,
-        )
+        if upcoming_players_only:
+            body_text, extra_images, image_url = _extract_short_highlights_and_images(
+                root,
+                base_url=base_url,
+                existing_image_url=image_url,
+            )
+        else:
+            body_text, extra_images, image_url = _extract_content_blocks_and_images(
+                root,
+                base_url=base_url,
+                existing_image_url=image_url,
+                page_title=_meta("og:title"),
+                upcoming_players_only=False,
+            )
 
     if not summary and body_text:
         for block in body_text.split("\n\n"):
             if not block.startswith("## "):
-                summary = block.lstrip("• ").strip()[:280]
+                summary = block.lstrip("• ").strip()[:220]
                 break
 
     return {
@@ -826,7 +1053,7 @@ def parse_mrbeliever_wp_posts(
     upcoming_only: bool = True,
     limit: int = 10,
 ) -> list[NewsItem]:
-    """Parse WordPress REST API posts from MrBelieverHub into upcoming next-week player NewsItems."""
+    """Parse WordPress REST API posts from MrBelieverHub into concise picture cards (upcoming players & season changes)."""
     results: list[NewsItem] = []
     seen_ids: set[str] = set()
 
@@ -841,7 +1068,8 @@ def parse_mrbeliever_wp_posts(
         raw_excerpt = (post.get("excerpt") or {}).get("rendered") if isinstance(post.get("excerpt"), dict) else ""
         excerpt = _strip_html(str(raw_excerpt or ""))
 
-        if upcoming_only and not is_upcoming_players_news(title, excerpt):
+        category = relevant_news_category(title, excerpt) if upcoming_only else classify_news(title, excerpt, official=False)
+        if upcoming_only and not category:
             continue
 
         slug = str(post.get("slug") or "").strip().strip("/")
@@ -872,27 +1100,33 @@ def parse_mrbeliever_wp_posts(
         image_url = featured_url
         if raw_content:
             content_soup = BeautifulSoup(str(raw_content), "html.parser")
-            body_text, extra_images, image_url = _extract_content_blocks_and_images(
-                content_soup,
-                base_url=MRBELIEVER_BASE_URL,
-                existing_image_url=featured_url,
-                page_title=title,
-                upcoming_players_only=upcoming_only,
-            )
+            if upcoming_only:
+                body_text, extra_images, image_url = _extract_short_highlights_and_images(
+                    content_soup,
+                    base_url=MRBELIEVER_BASE_URL,
+                    existing_image_url=featured_url,
+                )
+            else:
+                body_text, extra_images, image_url = _extract_content_blocks_and_images(
+                    content_soup,
+                    base_url=MRBELIEVER_BASE_URL,
+                    existing_image_url=featured_url,
+                    page_title=title,
+                    upcoming_players_only=False,
+                )
 
-        summary = excerpt[:320] if excerpt else ""
-        if not summary and body_text:
-            for block in body_text.split("\n\n"):
-                if not block.startswith("## "):
-                    summary = block.lstrip("• ").strip()[:280]
-                    break
+        if upcoming_only and not image_url:
+            continue
+
+        # Keep summary empty when concise bullets already exist so captions stay short and non-repetitive
+        summary = "" if (upcoming_only and body_text) else (excerpt[:220] if excerpt else "")
 
         results.append(
             NewsItem(
                 item_id=item_id,
                 title=title,
                 url=link,
-                category="Upcoming Players" if upcoming_only else classify_news(title, summary, official=False),
+                category=category,
                 source="MrBelieverHub",
                 summary=summary,
                 published_at=published_at,
@@ -932,7 +1166,6 @@ def parse_mrbeliever_news_html(
         heading = anchor.find(["h1", "h2", "h3", "h4"]) or container.find(["h1", "h2", "h3", "h4"])
         title = _strip_html(heading.get_text(" ", strip=True) if heading else anchor.get_text(" ", strip=True))
         if len(title) < 8 or title.lower() in {"read article", "read more", "news & leaks"}:
-            # Derive readable title from slug if card heading wasn't found
             slug_part = path.rsplit("/", 1)[-1].replace("-", " ").strip()
             if len(slug_part) < 8:
                 continue
@@ -942,10 +1175,11 @@ def parse_mrbeliever_news_html(
         for para in container.find_all("p"):
             p_text = _strip_html(para.get_text(" ", strip=True))
             if p_text and p_text != title and len(p_text) > 20:
-                summary = p_text[:280]
+                summary = p_text[:220]
                 break
 
-        if upcoming_only and not is_upcoming_players_news(title, summary):
+        category = relevant_news_category(title, summary) if upcoming_only else classify_news(title, summary, official=False)
+        if upcoming_only and not category:
             continue
 
         item_id = make_item_id(full_url, title)
@@ -961,7 +1195,7 @@ def parse_mrbeliever_news_html(
                 item_id=item_id,
                 title=title,
                 url=full_url,
-                category="Upcoming Players" if upcoming_only else classify_news(title, summary, official=False),
+                category=category,
                 source="MrBelieverHub",
                 summary=summary,
                 published_at=published_at,
@@ -1141,6 +1375,42 @@ async def translate_text_to_russian(client, text: str) -> str:
     return "\n\n".join(translated_chunks).strip() or clean
 
 
+def _is_player_roster_bullet(line: str) -> bool:
+    """Detect structured player-table bullets (e.g. '• Theo Hernández | 124 LB | 68,900') that should not be machine-translated."""
+    stripped = (line or "").strip()
+    return stripped.startswith("• ") and "|" in stripped and bool(re.search(r"\b1[0-3]\d\b", stripped))
+
+
+async def _translate_body_preserving_player_rows(client, body: str) -> str:
+    """Translate prose/feature bullets to Russian while keeping player-roster table rows accurate (no mangled names/LB->lb)."""
+    lines = [ln for ln in (body or "").splitlines() if ln.strip()]
+    if not lines:
+        return body
+
+    translatable_indices: list[int] = []
+    translatable_lines: list[str] = []
+    for idx, line in enumerate(lines):
+        if _is_player_roster_bullet(line) or has_cyrillic(line):
+            continue
+        translatable_indices.append(idx)
+        translatable_lines.append(line)
+
+    if not translatable_lines:
+        return "\n".join(lines)
+
+    translated_blob = await translate_text_to_russian(client, "\n\n".join(translatable_lines))
+    translated_parts = [p.strip() for p in translated_blob.split("\n\n") if p.strip()]
+    if len(translated_parts) == len(translatable_indices):
+        for idx, new_line in zip(translatable_indices, translated_parts):
+            lines[idx] = new_line
+        return "\n".join(lines)
+
+    # Fallback: translate line-by-line if paragraph count differed
+    for idx in translatable_indices:
+        lines[idx] = await translate_text_to_russian(client, lines[idx])
+    return "\n".join(lines)
+
+
 class NewsFetcher:
     """Fetches upcoming next-week FC Mobile player news (e.g. Winter Wonders Week 3 leaks & predictions)."""
 
@@ -1166,7 +1436,10 @@ class NewsFetcher:
 
     async def fetch_all(self) -> list[NewsItem]:
         async with build_async_client() as client:
-            tasks = [self._fetch_mrbeliever_upcoming_players(client)]
+            tasks = [
+                self._fetch_mrbeliever_upcoming_players(client),
+                self._fetch_ea_official(client),
+            ]
             for feed_url in self.extra_rss_feeds:
                 host = urlparse(feed_url).netloc or "Custom Feed"
                 tasks.append(
@@ -1189,21 +1462,27 @@ class NewsFetcher:
                     logger.warning("News source failed: %s", batch)
                     continue
                 for item in batch:
-                    if self.upcoming_players_only and item.category != "Upcoming Players":
-                        if not is_upcoming_players_news(item.title, item.summary):
-                            continue
-                        item = NewsItem(
-                            item_id=item.item_id,
-                            title=item.title,
-                            url=item.url,
-                            category="Upcoming Players",
-                            source=item.source,
-                            summary=item.summary,
-                            published_at=item.published_at,
-                            image_url=item.image_url,
-                            body=item.body,
-                            extra_images=item.extra_images,
+                    if self.upcoming_players_only:
+                        cat = (
+                            item.category
+                            if item.category in {"Upcoming Players", "Season Changes"}
+                            else relevant_news_category(item.title, item.summary)
                         )
+                        if not cat:
+                            continue
+                        if cat != item.category:
+                            item = NewsItem(
+                                item_id=item.item_id,
+                                title=item.title,
+                                url=item.url,
+                                category=cat,
+                                source=item.source,
+                                summary=item.summary,
+                                published_at=item.published_at,
+                                image_url=item.image_url,
+                                body=item.body,
+                                extra_images=item.extra_images,
+                            )
                     norm_title = re.sub(r"\W+", "", item.title.lower())
                     if item.item_id in seen_ids or norm_title in seen_titles:
                         continue
@@ -1211,9 +1490,16 @@ class NewsFetcher:
                     seen_titles.add(norm_title)
                     merged.append(item)
 
-            # Enrich (and localize to Russian if preferred) top articles
-            to_enrich = merged[: self.enrich_limit]
-            rest = merged[self.enrich_limit :]
+            # Newest published updates first (keeps upcoming week drops & latest season changes at top)
+            merged.sort(key=lambda it: (it.published_at or "", 1 if it.image_url else 0), reverse=True)
+
+            # Enrich top articles PLUS the newest Season Changes article so both categories are ready
+            enrich_indices: list[int] = list(range(min(self.enrich_limit, len(merged))))
+            for idx, it in enumerate(merged):
+                if it.category == "Season Changes" and idx not in enrich_indices:
+                    enrich_indices.append(idx)
+                    break
+            enrich_set = set(enrich_indices)
             sem = asyncio.Semaphore(4)
 
             async def _enrich_one(item: NewsItem) -> NewsItem:
@@ -1222,13 +1508,18 @@ class NewsFetcher:
                     or (item.summary and not has_cyrillic(item.summary))
                     or (item.body and not has_cyrillic(item.body))
                 )
-                if item.image_url and item.body and item.summary and not needs_translation:
+                if item.image_url and item.body and not needs_translation:
                     return item
                 async with sem:
                     return await self._enrich_article(client, item)
 
-            enriched = await asyncio.gather(*(_enrich_one(it) for it in to_enrich))
-            return [*enriched, *rest]
+            enriched_results = await asyncio.gather(*(_enrich_one(merged[i]) for i in enrich_indices))
+            enriched_by_idx = dict(zip(enrich_indices, enriched_results))
+            final_items = [enriched_by_idx.get(i, it) for i, it in enumerate(merged)]
+            if self.upcoming_players_only:
+                # Only keep picture news (must have an image)
+                final_items = [it for it in final_items if it.image_url]
+            return final_items
 
     async def _enrich_article(self, client, item: NewsItem) -> NewsItem:
         title = item.title
@@ -1238,8 +1529,8 @@ class NewsFetcher:
         body = item.body
         extra_images = item.extra_images
 
-        # Skip redundant HTTP fetch if WP API already supplied image, summary, and full body
-        if not (image_url and body and summary):
+        # Skip redundant HTTP fetch if WP API already supplied image and concise bullets
+        if not (image_url and body):
             try:
                 resp = await client.get(item.url, headers=self._lang_headers())
                 resp.raise_for_status()
@@ -1249,18 +1540,25 @@ class NewsFetcher:
                     upcoming_players_only=self.upcoming_players_only,
                 )
                 image_url = image_url or str(details["image_url"] or "")
-                summary = summary or str(details["summary"] or "")
+                if not body:
+                    body = str(details["body"] or "")
+                if not self.upcoming_players_only or not body:
+                    summary = summary or str(details["summary"] or "")
                 published_at = published_at or str(details["published_at"] or "")
-                body = str(details["body"] or body or "")
                 extra_images = tuple(details["extra_images"]) if details["extra_images"] else extra_images
             except Exception as exc:
                 logger.debug("Could not enrich article %s: %s", item.url, exc)
 
-        category = (
-            "Upcoming Players"
-            if (self.upcoming_players_only or item.category == "Upcoming Players")
-            else classify_news(title, summary, official=(item.source == "EA Official"))
-        )
+        if self.upcoming_players_only and body:
+            # Avoid duplicating a prose summary above the concise bullet list
+            summary = ""
+
+        if item.category in {"Upcoming Players", "Season Changes"}:
+            category = item.category
+        elif self.upcoming_players_only:
+            category = relevant_news_category(title, summary) or "Upcoming Players"
+        else:
+            category = classify_news(title, summary, official=(item.source == "EA Official"))
 
         if self.prefer_russian and self.translate_to_russian:
             if title and not has_cyrillic(title):
@@ -1268,7 +1566,7 @@ class NewsFetcher:
             if summary and not has_cyrillic(summary):
                 summary = await translate_text_to_russian(client, summary)
             if body and not has_cyrillic(body):
-                body = await translate_text_to_russian(client, body)
+                body = await _translate_body_preserving_player_rows(client, body)
 
         return NewsItem(
             item_id=item.item_id,

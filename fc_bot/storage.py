@@ -376,14 +376,18 @@ class Storage:
                             if (upgrade_title or ("/ru/" in item.url and "/ru/" not in existing["url"]))
                             else existing["url"]
                         )
-                        new_category = item.category if upgrade_title else existing["category"]
+                        is_concise_curated = item.category in {"Upcoming Players", "Season Changes"}
+                        new_category = item.category if (upgrade_title or is_concise_curated) else existing["category"]
                         new_summary = (
                             item.summary
                             if (
-                                item.summary
-                                and (
-                                    not existing["summary"]
-                                    or (_has_cyrillic(item.summary) and not _has_cyrillic(existing["summary"]))
+                                is_concise_curated
+                                or (
+                                    item.summary
+                                    and (
+                                        not existing["summary"]
+                                        or (_has_cyrillic(item.summary) and not _has_cyrillic(existing["summary"]))
+                                    )
                                 )
                             )
                             else existing["summary"]
@@ -403,7 +407,8 @@ class Storage:
                             if (
                                 item.body
                                 and (
-                                    not existing["body"]
+                                    is_concise_curated
+                                    or not existing["body"]
                                     or (_has_cyrillic(item.body) and not _has_cyrillic(existing["body"]))
                                 )
                             )
@@ -450,14 +455,19 @@ class Storage:
         *,
         with_image_only: bool = False,
         category: str | None = None,
+        categories: Iterable[str] | None = None,
     ) -> list[NewsItem]:
         clauses: list[str] = []
         params: list[object] = []
         if with_image_only:
             clauses.append("image_url != ''")
+        cat_list = [c for c in (categories or []) if c]
         if category:
-            clauses.append("category = ?")
-            params.append(category)
+            cat_list.append(category)
+        if cat_list:
+            placeholders = ", ".join("?" for _ in cat_list)
+            clauses.append(f"category IN ({placeholders})")
+            params.extend(cat_list)
         where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
         params.append(limit)
         rows = self._conn.execute(

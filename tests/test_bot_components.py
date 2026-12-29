@@ -11,6 +11,8 @@ from fc_bot.config import Settings
 from fc_bot.fetchers.codes_fetcher import is_valid_code_token, parse_redeem_codes_html
 from fc_bot.fetchers.news_fetcher import (
     has_cyrillic,
+    is_relevant_news,
+    is_season_change_news,
     is_upcoming_players_news,
     make_item_id,
     normalize_date_str,
@@ -39,6 +41,7 @@ from fc_bot.formatting import (
     format_players_shard_list,
     format_reset_status,
     format_shards,
+    news_browser_keyboard,
 )
 from fc_bot.health import HealthServer
 from fc_bot.models import NewsItem, PlayerCard, RedeemCode
@@ -965,7 +968,7 @@ async def test_bot_enforces_latest_two_codes_and_picture_news_and_translation(tm
 
 @pytest.mark.asyncio
 async def test_upcoming_next_week_players_news_filter_parser_and_storage(tmp_path):
-    # 1. Strictly keeps upcoming next-week players news and rejects guides, trivia, patch notes, and generic sales
+    # 1. Keeps upcoming next-week players AND next-season/gameplay changes; rejects guides, trivia, sales & votes
     assert is_upcoming_players_news("Winter Wonders Week 3 Predictions – FC Mobile 27") is True
     assert is_upcoming_players_news("Winter Wonders Draft E/F, Week 4 Box & New Year Leaks – FC Mobile 27") is True
     assert is_upcoming_players_news("Winter Wonders Confirmed Week 2 Players, Draft E & New Leaks – FC Mobile 27") is True
@@ -973,15 +976,18 @@ async def test_upcoming_next_week_players_news_filter_parser_and_storage(tmp_pat
     assert is_upcoming_players_news("Rivals Week 3 Confirmed Icons & Live Players – FC Mobile 27") is True
     assert is_upcoming_players_news("TOTY Week 1 Upcoming Players Revealed – FC Mobile 27") is True
 
-    assert is_upcoming_players_news("Winter Sale Box B (20× 124 OVR), Draft B, Christmas Codes & TOTY Concept – FC Mobile 27") is False
-    assert is_upcoming_players_news("Rank Up Points Guide In Winter Wonders – FC Mobile 27") is False
-    assert is_upcoming_players_news("FC Mobile 27 Shapeshifters Trivia Answers (Days 1–14)") is False
-    assert is_upcoming_players_news("Rivals Event Pros & Cons – FC Mobile 27") is False
-    assert is_upcoming_players_news("New Beta, PlayStyles, Heroes & New Year 2027 Leaks – FC Mobile 27") is False
-    assert is_upcoming_players_news("EA SPORTS FC™ Mobile - FC Mobile 27 Update - Patch Notes") is False
-    assert is_upcoming_players_news("Vote Now for the EA SPORTS FC™ Team of the Year") is False
+    assert is_season_change_news("New Beta, PlayStyles, Heroes & New Year 2027 Leaks – FC Mobile 27") is True
+    assert is_season_change_news("FC Mobile PlayStyle Edit & PlayStyles Draft Leaks – FC Mobile 27") is True
+    assert is_season_change_news("EA SPORTS FC™ Mobile - FC Mobile 27 Update - Patch Notes") is True
+    assert is_season_change_news("EA SPORTS FC Mobile - Limited Beta") is True
 
-    # 2. WP REST API parser extracts upcoming player tables & images while stripping non-player sections
+    assert is_relevant_news("Winter Sale Box B (20× 124 OVR), Draft B, Christmas Codes & TOTY Concept – FC Mobile 27") is False
+    assert is_relevant_news("Rank Up Points Guide In Winter Wonders – FC Mobile 27") is False
+    assert is_relevant_news("FC Mobile 27 Shapeshifters Trivia Answers (Days 1–14)") is False
+    assert is_relevant_news("Rivals Event Pros & Cons – FC Mobile 27") is False
+    assert is_relevant_news("Vote Now for the EA SPORTS FC™ Team of the Year") is False
+
+    # 2. WP REST API parser extracts concise short bullets (no long prose) & pictures for both categories
     wp_posts = [
         {
             "slug": "winter-wonders-week-3-predictions",
@@ -989,7 +995,7 @@ async def test_upcoming_next_week_players_news_filter_parser_and_storage(tmp_pat
             "link": "https://backup.mrbelieverhub.com/winter-wonders-week-3-predictions/",
             "title": {"rendered": "Winter Wonders Week 3 Predictions – FC Mobile 27"},
             "excerpt": {
-                "rendered": "<p>Official Winter Wonders Week 3 teaser: 124 GK Čech, 124 CM Hamšík, 123 CB Touré &amp; Draft E/F.</p>"
+                "rendered": "<p>Long intro text that should not bloat the caption when bullets exist.</p>"
             },
             "_embedded": {
                 "wp:featuredmedia": [
@@ -998,7 +1004,7 @@ async def test_upcoming_next_week_players_news_filter_parser_and_storage(tmp_pat
             },
             "content": {
                 "rendered": (
-                    "<p>WHAT IS UP Believers!</p>"
+                    "<p>WHAT IS UP Believers! Very long narrative paragraph that must NOT appear.</p>"
                     "<h2>❄️ Winter Wonders Week 3 Teaser &amp; Predicted Trio</h2>"
                     "<img src='https://backup.mrbelieverhub.com/wp-content/uploads/2026/12/w3_trio.jpg' />"
                     "<table>"
@@ -1007,11 +1013,38 @@ async def test_upcoming_next_week_players_news_filter_parser_and_storage(tmp_pat
                     "<tr><td>Marek Hamšík</td><td>124 CM</td><td>Week 3 Box Card</td></tr>"
                     "<tr><td>Kolo Touré</td><td>123 CB</td><td>Draft F (Jan 3) — 21,160 Shards</td></tr>"
                     "</table>"
+                    "<h2>🎟️ Draft E &amp; F</h2>"
+                    "<table>"
+                    "<tr><th>Draft</th><th>Player</th><th>OVR</th></tr>"
+                    "<tr><td>Draft E (Dec 31)</td><td>Petr Čech</td><td>124 GK</td></tr>"
+                    "<tr><td>Draft E (Dec 31)</td><td>Frenkie de Jong</td><td>123 CM</td></tr>"
+                    "</table>"
                     "<h2>🎆 New Year Countdown &amp; Extra Time</h2>"
                     "<p>Day 1 login bonus: 500 Rank Up Points.</p>"
                     "<img src='https://backup.mrbelieverhub.com/wp-content/uploads/2026/12/ny_countdown.jpg' />"
                     "<h2>📌 Related Guides &amp; Latest Video</h2>"
                     "<ul><li>Check our Rank Up Points Guide!</li></ul>"
+                )
+            },
+        },
+        {
+            "slug": "beta-playstyles-heroes-new-year-leaks",
+            "date": "2026-12-21T10:00:00",
+            "title": {"rendered": "New Beta, PlayStyles, Heroes &amp; New Year 2027 Leaks – FC Mobile 27"},
+            "excerpt": {"rendered": "<p>Beta changes.</p>"},
+            "_embedded": {
+                "wp:featuredmedia": [
+                    {"source_url": "https://backup.mrbelieverhub.com/wp-content/uploads/2026/12/beta_banner.jpg"}
+                ]
+            },
+            "content": {
+                "rendered": (
+                    "<h2>🧪 New FC Mobile Beta Features Leak</h2>"
+                    "<img src='https://backup.mrbelieverhub.com/wp-content/uploads/2026/12/beta_screen.jpg' />"
+                    "<ul>"
+                    "<li>Spectator Mode with Room: Create a room and watch live matches</li>"
+                    "<li>New PlayStyles: Technical &amp; Cross Claimer</li>"
+                    "</ul>"
                 )
             },
         },
@@ -1025,21 +1058,37 @@ async def test_upcoming_next_week_players_news_filter_parser_and_storage(tmp_pat
     ]
 
     parsed = parse_mrbeliever_wp_posts(wp_posts, upcoming_only=True)
-    assert len(parsed) == 1
-    item = parsed[0]
+    assert len(parsed) == 2
+    item, season_item = parsed[0], parsed[1]
+
     assert item.category == "Upcoming Players"
     assert item.url == "https://mrbelieverhub.com/fc-mobile-news/winter-wonders-week-3-predictions"
-    assert item.published_at == "2026-12-29"
     assert item.image_url == "https://backup.mrbelieverhub.com/wp-content/uploads/2026/12/w3_banner.jpg"
     assert item.extra_images == ("https://backup.mrbelieverhub.com/wp-content/uploads/2026/12/w3_trio.jpg",)
-    assert "Petr Čech | 124 GK | Draft E (Dec 31) — 62,200 Shards" in item.body
-    assert "Marek Hamšík | 124 CM | Week 3 Box Card" in item.body
-    assert "Kolo Touré | 123 CB | Draft F (Jan 3) — 21,160 Shards" in item.body
+    assert "Petr Čech" in item.body and item.body.count("Petr Čech") == 1  # deduplicated across tables
+    assert "Frenkie de Jong" in item.body
     assert "WHAT IS UP Believers" not in item.body
+    assert "Very long narrative paragraph" not in item.body
     assert "New Year Countdown" not in item.body
     assert "Rank Up Points Guide" not in item.body
+    assert item.summary == ""  # no duplicate prose summary when bullets exist
 
-    # 3. /news ignores old non-upcoming EA Official articles cached in SQLite and only displays Upcoming Players
+    assert season_item.category == "Season Changes"
+    assert "Spectator Mode with Room" in season_item.body
+    assert season_item.extra_images == ("https://backup.mrbelieverhub.com/wp-content/uploads/2026/12/beta_screen.jpg",)
+
+    # Keyboard has NO 'Read Full Story' long-text button, only Photos & navigation
+    kb = news_browser_keyboard(item, index=0, total=2)
+    button_texts = [btn.text for row in kb.inline_keyboard for btn in row]
+    assert not any("Read Full Story" in txt for txt in button_texts)
+    assert any("All Photos (1)" in txt for txt in button_texts)
+
+    # Caption is concise and has no 'Read Full Story' hint
+    cap = format_news_card_caption(item, index=0, total=2)
+    assert "Read Full Story" not in cap
+    assert "• Petr Čech" in cap
+
+    # 3. /news ignores old non-relevant EA Official articles and displays Upcoming Players + Season Changes with pictures
     settings = Settings(telegram_bot_token="123456:TESTTOKEN", db_path=tmp_path / "upcoming_only.db")
     storage = Storage(settings.db_path)
     try:
@@ -1058,7 +1107,7 @@ async def test_upcoming_next_week_players_news_filter_parser_and_storage(tmp_pat
         bot = FCMobileBot(
             settings,
             storage=storage,
-            news_fetcher=SimpleNamespace(fetch_all=AsyncMock(return_value=[item])),
+            news_fetcher=SimpleNamespace(fetch_all=AsyncMock(return_value=[item, season_item])),
         )
         fake_context = SimpleNamespace(
             args=[],

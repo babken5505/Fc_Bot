@@ -3,6 +3,8 @@
 from fc_bot.fetchers.codes_fetcher import CodesFetcher, parse_redeem_codes_html
 from fc_bot.fetchers.news_fetcher import (
     NewsFetcher,
+    is_relevant_news,
+    is_season_change_news,
     is_upcoming_players_news,
     parse_ea_news_html,
     parse_mrbeliever_wp_posts,
@@ -19,6 +21,8 @@ __all__ = [
     "CodesFetcher",
     "NewsFetcher",
     "PlayersFetcher",
+    "is_relevant_news",
+    "is_season_change_news",
     "is_upcoming_players_news",
     "parse_ea_news_html",
     "parse_mrbeliever_wp_posts",
