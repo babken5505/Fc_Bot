@@ -18,12 +18,112 @@ logger = logging.getLogger(__name__)
 
 EA_NEWS_URL = "https://www.ea.com/games/ea-sports-fc/fc-mobile/news"
 EA_NEWS_URL_RU = "https://www.ea.com/ru/games/ea-sports-fc/fc-mobile/news"
+MRBELIEVER_BASE_URL = "https://mrbelieverhub.com"
+MRBELIEVER_NEWS_PAGE_URL = "https://mrbelieverhub.com/fc-mobile-news"
+MRBELIEVER_WP_NEWS_URL = "https://mrbelieverhub.com/wp-json/wp/v2/posts?categories=1069&per_page=15&_embed"
 GOOGLE_TRANSLATE_URL = "https://translate.googleapis.com/translate_a/single"
 RU_ACCEPT_LANGUAGE = "ru-RU,ru;q=0.9,en-US;q=0.7,en;q=0.5"
 GOOGLE_NEWS_RSS_URL = (
     "https://news.google.com/rss/search?"
     "q=%22FC+Mobile%22+(update+OR+%22patch+notes%22+OR+%22pitch+notes%22+OR+event+OR+%22redeem%22)"
     "&hl=en-US&gl=US&ceid=US:en"
+)
+
+_WEEK_NUMBER_RE = re.compile(
+    r"\b(?:weeks?\s*\d+|w\d+(?:\s*[-–—]\s*\d+)?|недел[яиейью]\s*\d+|\d+\s*[-–—]?(?:я|й|ю)?\s*недел[яиейью])\b",
+    re.IGNORECASE,
+)
+
+_UPCOMING_PLAYER_CONTEXT_KEYWORDS = (
+    "prediction",
+    "leak",
+    "upcoming",
+    "confirmed",
+    "teaser",
+    "reveal",
+    "player",
+    "icon",
+    "hero",
+    "draft",
+    "box",
+    "ovr",
+    "card",
+    "lineup",
+    "roster",
+    "next week",
+    "arrives",
+    "gallery",
+    "прогноз",
+    "утечк",
+    "слив",
+    "предстоящ",
+    "следующ",
+    "игрок",
+    "кумир",
+    "геро",
+    "драфт",
+)
+
+_UPCOMING_EXCLUDE_TITLE_KEYWORDS = (
+    "trivia",
+    "event guide",
+    "pro tips",
+    "preparation guide",
+    "prep guide",
+    "pros & cons",
+    "pros and cons",
+    "rank up points guide",
+    "vouchers guide",
+    "skill points guide",
+    "investment guide",
+    "how to ",
+    "card review",
+    "player review",
+    "patch notes",
+    "pitch notes",
+    "gameplay update",
+    "limited beta",
+    "new beta",
+    "livestream alert",
+    "stream summary",
+    "playstyle edit",
+    "playstyles draft",
+    "redeem code",
+    "active codes",
+    "winter market",
+    "reward calendar",
+)
+
+_UPCOMING_NON_WEEK_EXCLUDE_KEYWORDS = (
+    "winter sale",
+    "black friday",
+    "store box",
+    "toty concept",
+)
+
+_NON_PLAYER_SECTION_HEADINGS = (
+    "related guide",
+    "related post",
+    "latest video",
+    "redeem code",
+    "winter market",
+    "market price",
+    "extra time",
+    "new year countdown",
+    "mystery event",
+    "google play",
+    "quick status",
+    "live dec",
+    "how to redeem",
+    "trivia",
+    "faq",
+    "conclusion",
+    "final thoughts",
+)
+
+_GREETING_LINE_RE = re.compile(
+    r"^(?:what\s+is\s+up|hey\s+believers|welcome\s+back|hello\s+believers)\b",
+    re.IGNORECASE,
 )
 
 _PATCH_KEYWORDS = (
@@ -196,7 +296,50 @@ def make_item_id(url: str, title: str = "") -> str:
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:20]
 
 
+def is_upcoming_players_news(title: str, summary: str = "") -> bool:
+    """Return True only for news about upcoming next-week players (e.g. Winter Wonders Week 3 predictions/leaks)."""
+    clean_title = (title or "").strip().lower()
+    if not clean_title:
+        return False
+    combined = f"{clean_title} {(summary or '').strip().lower()}"
+
+    has_week_num = bool(_WEEK_NUMBER_RE.search(clean_title))
+
+    if any(kw in clean_title for kw in _UPCOMING_EXCLUDE_TITLE_KEYWORDS):
+        # Allow if the title explicitly highlights a weekly player drop despite mentioning e.g. redeem code
+        if not (has_week_num and any(k in clean_title for k in ("player", "icon", "hero", "prediction", "confirmed", "draft", "leak"))):
+            return False
+
+    if not has_week_num and any(kw in clean_title for kw in _UPCOMING_NON_WEEK_EXCLUDE_KEYWORDS):
+        return False
+
+    # 1. Explicit weekly player release/leak/prediction (e.g., "Winter Wonders Week 3 Predictions", "Rivals Week 2 Confirmed Icons")
+    if has_week_num and any(kw in combined for kw in _UPCOMING_PLAYER_CONTEXT_KEYWORDS):
+        return True
+
+    # 2. Explicit upcoming / next-week player news
+    if any(marker in clean_title for marker in ("upcoming", "next week", "предстоящ", "следующ")):
+        if any(k in combined for k in ("player", "icon", "hero", "card", "ovr", "draft", "roster", "lineup", "игрок", "кумир", "геро")):
+            return True
+
+    # 3. Draft / Confirmed player leaks (e.g. "Rivals Box G, Draft H & Leaks", "Confirmed Icons & Live Players")
+    if re.search(r"\bdrafts?\b", clean_title) and any(
+        k in clean_title for k in ("leak", "prediction", "player", "confirmed", "upcoming", "icon", "hero")
+    ):
+        return True
+
+    if "confirmed" in clean_title and any(k in clean_title for k in ("player", "icon", "hero", "card", "lineup")):
+        return True
+
+    if any(phrase in clean_title for phrase in ("leaked players", "predicted players", "upcoming players", "new players leak")):
+        return True
+
+    return False
+
+
 def classify_news(title: str, summary: str = "", *, official: bool = False) -> str:
+    if not official and is_upcoming_players_news(title, summary):
+        return "Upcoming Players"
     haystack = f"{title} {summary}".lower()
     if any(kw in haystack for kw in _PATCH_KEYWORDS):
         return "Patch Notes"
@@ -484,7 +627,155 @@ def parse_ea_news_html(html_text: str, base_url: str = "https://www.ea.com") -> 
     return results[:15]
 
 
-def parse_article_html(html_text: str, base_url: str = "https://www.ea.com") -> dict[str, object]:
+def _is_non_player_section_heading(text: str) -> bool:
+    low = (text or "").strip().lower()
+    return any(kw in low for kw in _NON_PLAYER_SECTION_HEADINGS)
+
+
+def _format_html_table_rows(table: Tag) -> list[str]:
+    """Convert an HTML table of upcoming players into readable bullet lines."""
+    rows: list[str] = []
+    for row_idx, tr in enumerate(table.find_all("tr")):
+        ths = tr.find_all("th")
+        cells = [_strip_html(c.get_text(" ", strip=True)) for c in tr.find_all(["th", "td"])]
+        cells = [c for c in cells if c]
+        if not cells:
+            continue
+        # Skip header row
+        if row_idx == 0 and (
+            ths
+            or any(
+                h in cells[0].lower()
+                for h in ("player", "draft", "item", "ovr", "position", "name", "box", "week")
+            )
+        ):
+            continue
+        rows.append("• " + " | ".join(cells))
+    return rows
+
+
+def _extract_content_blocks_and_images(
+    root: Tag,
+    *,
+    base_url: str,
+    existing_image_url: str = "",
+    page_title: str = "",
+    upcoming_players_only: bool = False,
+) -> tuple[str, list[str], str]:
+    """Extract clean readable text blocks (including tables) and usable images from an article container."""
+    root_copy = BeautifulSoup(str(root), "html.parser")
+    for noisy in root_copy.find_all(["nav", "footer", "aside", "script", "style", "noscript", "form", "button"]):
+        noisy.decompose()
+
+    norm_title = re.sub(r"\W+", "", page_title.lower()) if page_title else ""
+    image_url = existing_image_url
+    seen_imgs: set[str] = {image_url} if image_url else set()
+    extra_images: list[str] = []
+    body_blocks: list[str] = []
+    seen_blocks: set[str] = set()
+    skip_section = False
+
+    for el in root_copy.find_all(["h2", "h3", "p", "li", "table", "img"]):
+        if el.name == "h2":
+            text = _strip_html(el.get_text(" ", strip=True))
+            if upcoming_players_only and _is_non_player_section_heading(text):
+                skip_section = True
+                continue
+            skip_section = False
+            if len(text) < 4 or len(text) > 120:
+                continue
+            lower = text.lower()
+            if any(phrase in lower for phrase in _BOILERPLATE_PHRASES):
+                continue
+            norm = re.sub(r"\W+", "", lower)
+            if norm and norm != norm_title and norm not in seen_blocks:
+                seen_blocks.add(norm)
+                body_blocks.append(f"## {text}")
+            continue
+
+        if el.name == "h3":
+            text = _strip_html(el.get_text(" ", strip=True))
+            if upcoming_players_only and _is_non_player_section_heading(text):
+                skip_section = True
+                continue
+            if skip_section or len(text) < 4 or len(text) > 120:
+                continue
+            lower = text.lower()
+            if any(phrase in lower for phrase in _BOILERPLATE_PHRASES):
+                continue
+            norm = re.sub(r"\W+", "", lower)
+            if norm and norm != norm_title and norm not in seen_blocks:
+                seen_blocks.add(norm)
+                body_blocks.append(f"## {text}")
+            continue
+
+        if skip_section:
+            continue
+
+        if el.name == "img":
+            raw_src = el.get("src") or el.get("data-src") or ""
+            cand = normalize_image_url(str(raw_src), base_url)
+            if not _is_usable_article_image(cand) or cand in seen_imgs:
+                continue
+            seen_imgs.add(cand)
+            if not image_url:
+                image_url = cand
+            elif len(extra_images) < 5:
+                extra_images.append(cand)
+            continue
+
+        if el.name == "table":
+            for line in _format_html_table_rows(el):
+                norm = re.sub(r"\W+", "", line.lower())
+                if norm and norm not in seen_blocks:
+                    seen_blocks.add(norm)
+                    body_blocks.append(line)
+            continue
+
+        # Skip text nodes inside tables (already formatted cleanly above) or nested <p> inside <li>
+        if el.find_parent("table") is not None:
+            continue
+        if el.name == "p" and el.find_parent("li") is not None:
+            continue
+
+        text = _strip_html(el.get_text(" ", strip=True))
+        if len(text) < 4:
+            continue
+        if upcoming_players_only and _GREETING_LINE_RE.match(text):
+            continue
+        lower = text.lower()
+        if any(phrase in lower for phrase in _BOILERPLATE_PHRASES):
+            continue
+        norm = re.sub(r"\W+", "", lower)
+        if not norm or norm == norm_title or norm in seen_blocks:
+            continue
+        if el.name == "li":
+            if len(text) < 12:
+                continue
+            seen_blocks.add(norm)
+            body_blocks.append(f"• {text}")
+        else:
+            if len(text) < 20:
+                continue
+            seen_blocks.add(norm)
+            body_blocks.append(text)
+
+    # Remove trailing orphan headings with no content under them
+    while body_blocks and body_blocks[-1].startswith("## "):
+        body_blocks.pop()
+
+    body_text = "\n\n".join(body_blocks)
+    if len(body_text) > 8000:
+        body_text = body_text[:7997].rsplit(" ", 1)[0].rstrip() + "..."
+    return body_text, extra_images, image_url
+
+
+def parse_article_html(
+    html_text: str,
+    base_url: str = "https://www.ea.com",
+    *,
+    upcoming_players_only: bool = False,
+) -> dict[str, object]:
     """Extract og:image, summary, publish date, readable body text, and extra images from an article page."""
     soup = BeautifulSoup(html_text, "html.parser")
 
@@ -501,77 +792,21 @@ def parse_article_html(html_text: str, base_url: str = "https://www.ea.com") -> 
         _meta("article:published_time") or _meta("og:updated_time") or _meta("pubdate")
     )
 
-    # Remove non-content regions before extracting readable text
     root = soup.find("main") or soup.find("article") or soup.body
-    body_blocks: list[str] = []
+    body_text = ""
     extra_images: list[str] = []
 
     if root is not None:
-        # Work on a detached copy so we don't mutate caller state
-        root_copy = BeautifulSoup(str(root), "html.parser")
-        for noisy in root_copy.find_all(["nav", "footer", "aside", "script", "style", "noscript", "form", "button"]):
-            noisy.decompose()
+        body_text, extra_images, image_url = _extract_content_blocks_and_images(
+            root,
+            base_url=base_url,
+            existing_image_url=image_url,
+            page_title=_meta("og:title"),
+            upcoming_players_only=upcoming_players_only,
+        )
 
-        seen_imgs: set[str] = set()
-        if image_url:
-            seen_imgs.add(image_url)
-
-        for img in root_copy.find_all("img"):
-            raw_src = img.get("src") or img.get("data-src") or ""
-            cand = normalize_image_url(str(raw_src), base_url)
-            if not _is_usable_article_image(cand) or cand in seen_imgs:
-                continue
-            seen_imgs.add(cand)
-            if not image_url:
-                image_url = cand
-            else:
-                extra_images.append(cand)
-            if len(extra_images) >= 5:
-                break
-
-        page_title = _meta("og:title")
-        norm_title = re.sub(r"\W+", "", page_title.lower()) if page_title else ""
-        seen_blocks: set[str] = set()
-
-        for el in root_copy.find_all(["h2", "h3", "p", "li"]):
-            # Skip elements inside nested lists already captured or navigation links
-            if el.name == "p" and el.find_parent("li") is not None:
-                continue
-            text = _strip_html(el.get_text(" ", strip=True))
-            if len(text) < 4:
-                continue
-            lower = text.lower()
-            if any(phrase in lower for phrase in _BOILERPLATE_PHRASES):
-                continue
-            norm = re.sub(r"\W+", "", lower)
-            if not norm or norm == norm_title or norm in seen_blocks:
-                continue
-            if el.name in {"h2", "h3"}:
-                if len(text) > 120:
-                    continue
-                seen_blocks.add(norm)
-                body_blocks.append(f"## {text}")
-            elif el.name == "li":
-                if len(text) < 12:
-                    continue
-                seen_blocks.add(norm)
-                body_blocks.append(f"• {text}")
-            else:
-                if len(text) < 20:
-                    continue
-                seen_blocks.add(norm)
-                body_blocks.append(text)
-
-    # Remove trailing orphan headings with no content under them
-    while body_blocks and body_blocks[-1].startswith("## "):
-        body_blocks.pop()
-
-    body_text = "\n\n".join(body_blocks)
-    if len(body_text) > 8000:
-        body_text = body_text[:7997].rsplit(" ", 1)[0].rstrip() + "..."
-
-    if not summary and body_blocks:
-        for block in body_blocks:
+    if not summary and body_text:
+        for block in body_text.split("\n\n"):
             if not block.startswith("## "):
                 summary = block.lstrip("• ").strip()[:280]
                 break
@@ -583,6 +818,160 @@ def parse_article_html(html_text: str, base_url: str = "https://www.ea.com") -> 
         "body": body_text,
         "extra_images": tuple(extra_images),
     }
+
+
+def parse_mrbeliever_wp_posts(
+    posts: list[dict],
+    *,
+    upcoming_only: bool = True,
+    limit: int = 10,
+) -> list[NewsItem]:
+    """Parse WordPress REST API posts from MrBelieverHub into upcoming next-week player NewsItems."""
+    results: list[NewsItem] = []
+    seen_ids: set[str] = set()
+
+    for post in posts:
+        if not isinstance(post, dict):
+            continue
+        raw_title = (post.get("title") or {}).get("rendered") if isinstance(post.get("title"), dict) else ""
+        title = _strip_html(str(raw_title or ""))
+        if not title:
+            continue
+
+        raw_excerpt = (post.get("excerpt") or {}).get("rendered") if isinstance(post.get("excerpt"), dict) else ""
+        excerpt = _strip_html(str(raw_excerpt or ""))
+
+        if upcoming_only and not is_upcoming_players_news(title, excerpt):
+            continue
+
+        slug = str(post.get("slug") or "").strip().strip("/")
+        link = f"{MRBELIEVER_NEWS_PAGE_URL}/{slug}" if slug else str(post.get("link") or "").strip()
+        if not link:
+            continue
+
+        item_id = make_item_id(link, title)
+        if item_id in seen_ids:
+            continue
+        seen_ids.add(item_id)
+
+        published_at = normalize_date_str(str(post.get("date") or post.get("date_gmt") or ""))
+
+        # Extract featured banner from _embedded["wp:featuredmedia"]
+        featured_url = ""
+        embedded = post.get("_embedded")
+        if isinstance(embedded, dict):
+            media_list = embedded.get("wp:featuredmedia")
+            if isinstance(media_list, list) and media_list and isinstance(media_list[0], dict):
+                cand = normalize_image_url(str(media_list[0].get("source_url") or ""), MRBELIEVER_BASE_URL)
+                if _is_usable_article_image(cand):
+                    featured_url = cand
+
+        raw_content = (post.get("content") or {}).get("rendered") if isinstance(post.get("content"), dict) else ""
+        body_text = ""
+        extra_images: list[str] = []
+        image_url = featured_url
+        if raw_content:
+            content_soup = BeautifulSoup(str(raw_content), "html.parser")
+            body_text, extra_images, image_url = _extract_content_blocks_and_images(
+                content_soup,
+                base_url=MRBELIEVER_BASE_URL,
+                existing_image_url=featured_url,
+                page_title=title,
+                upcoming_players_only=upcoming_only,
+            )
+
+        summary = excerpt[:320] if excerpt else ""
+        if not summary and body_text:
+            for block in body_text.split("\n\n"):
+                if not block.startswith("## "):
+                    summary = block.lstrip("• ").strip()[:280]
+                    break
+
+        results.append(
+            NewsItem(
+                item_id=item_id,
+                title=title,
+                url=link,
+                category="Upcoming Players" if upcoming_only else classify_news(title, summary, official=False),
+                source="MrBelieverHub",
+                summary=summary,
+                published_at=published_at,
+                image_url=image_url,
+                body=body_text,
+                extra_images=tuple(extra_images),
+            )
+        )
+        if len(results) >= limit:
+            break
+
+    return results
+
+
+def parse_mrbeliever_news_html(
+    html_text: str,
+    *,
+    base_url: str = MRBELIEVER_NEWS_PAGE_URL,
+    upcoming_only: bool = True,
+    limit: int = 10,
+) -> list[NewsItem]:
+    """Fallback parser for https://mrbelieverhub.com/fc-mobile-news HTML listing."""
+    soup = BeautifulSoup(html_text, "html.parser")
+    results: list[NewsItem] = []
+    seen_ids: set[str] = set()
+
+    for anchor in soup.find_all("a", href=True):
+        href = anchor["href"].strip()
+        if "/fc-mobile-news/" not in href:
+            continue
+        full_url = urljoin(base_url, href)
+        path = urlparse(full_url).path.rstrip("/")
+        if path.endswith("/fc-mobile-news"):
+            continue
+
+        container = anchor.find_parent(["article", "div", "li"]) or anchor
+        heading = anchor.find(["h1", "h2", "h3", "h4"]) or container.find(["h1", "h2", "h3", "h4"])
+        title = _strip_html(heading.get_text(" ", strip=True) if heading else anchor.get_text(" ", strip=True))
+        if len(title) < 8 or title.lower() in {"read article", "read more", "news & leaks"}:
+            # Derive readable title from slug if card heading wasn't found
+            slug_part = path.rsplit("/", 1)[-1].replace("-", " ").strip()
+            if len(slug_part) < 8:
+                continue
+            title = slug_part.title()
+
+        summary = ""
+        for para in container.find_all("p"):
+            p_text = _strip_html(para.get_text(" ", strip=True))
+            if p_text and p_text != title and len(p_text) > 20:
+                summary = p_text[:280]
+                break
+
+        if upcoming_only and not is_upcoming_players_news(title, summary):
+            continue
+
+        item_id = make_item_id(full_url, title)
+        if item_id in seen_ids:
+            continue
+        seen_ids.add(item_id)
+
+        image_url = _extract_img_from_tag(anchor, base_url) or _extract_img_from_tag(container, base_url)
+        published_at = normalize_date_str(container.get_text(" ", strip=True))
+
+        results.append(
+            NewsItem(
+                item_id=item_id,
+                title=title,
+                url=full_url,
+                category="Upcoming Players" if upcoming_only else classify_news(title, summary, official=False),
+                source="MrBelieverHub",
+                summary=summary,
+                published_at=published_at,
+                image_url=image_url,
+            )
+        )
+        if len(results) >= limit:
+            break
+
+    return results
 
 
 def _extract_rss_image(entry: object, base_url: str) -> str:
@@ -753,7 +1142,7 @@ async def translate_text_to_russian(client, text: str) -> str:
 
 
 class NewsFetcher:
-    """Fetches FC Mobile picture news, patch notes, and live events with full in-app readable content."""
+    """Fetches upcoming next-week FC Mobile player news (e.g. Winter Wonders Week 3 leaks & predictions)."""
 
     def __init__(
         self,
@@ -762,11 +1151,13 @@ class NewsFetcher:
         enrich_limit: int = 4,
         prefer_russian: bool = True,
         translate_to_russian: bool = True,
+        upcoming_players_only: bool = True,
     ) -> None:
         self.extra_rss_feeds = extra_rss_feeds or []
         self.enrich_limit = enrich_limit
         self.prefer_russian = prefer_russian
         self.translate_to_russian = translate_to_russian
+        self.upcoming_players_only = upcoming_players_only
 
     def _lang_headers(self) -> dict[str, str]:
         if self.prefer_russian:
@@ -775,7 +1166,7 @@ class NewsFetcher:
 
     async def fetch_all(self) -> list[NewsItem]:
         async with build_async_client() as client:
-            tasks = [self._fetch_ea_official(client)]
+            tasks = [self._fetch_mrbeliever_upcoming_players(client)]
             for feed_url in self.extra_rss_feeds:
                 host = urlparse(feed_url).netloc or "Custom Feed"
                 tasks.append(
@@ -798,6 +1189,21 @@ class NewsFetcher:
                     logger.warning("News source failed: %s", batch)
                     continue
                 for item in batch:
+                    if self.upcoming_players_only and item.category != "Upcoming Players":
+                        if not is_upcoming_players_news(item.title, item.summary):
+                            continue
+                        item = NewsItem(
+                            item_id=item.item_id,
+                            title=item.title,
+                            url=item.url,
+                            category="Upcoming Players",
+                            source=item.source,
+                            summary=item.summary,
+                            published_at=item.published_at,
+                            image_url=item.image_url,
+                            body=item.body,
+                            extra_images=item.extra_images,
+                        )
                     norm_title = re.sub(r"\W+", "", item.title.lower())
                     if item.item_id in seen_ids or norm_title in seen_titles:
                         continue
@@ -832,19 +1238,29 @@ class NewsFetcher:
         body = item.body
         extra_images = item.extra_images
 
-        try:
-            resp = await client.get(item.url, headers=self._lang_headers())
-            resp.raise_for_status()
-            details = parse_article_html(resp.text, base_url=str(resp.url))
-            image_url = image_url or str(details["image_url"] or "")
-            summary = summary or str(details["summary"] or "")
-            published_at = published_at or str(details["published_at"] or "")
-            body = str(details["body"] or body or "")
-            extra_images = tuple(details["extra_images"]) if details["extra_images"] else extra_images
-        except Exception as exc:
-            logger.debug("Could not enrich article %s: %s", item.url, exc)
+        # Skip redundant HTTP fetch if WP API already supplied image, summary, and full body
+        if not (image_url and body and summary):
+            try:
+                resp = await client.get(item.url, headers=self._lang_headers())
+                resp.raise_for_status()
+                details = parse_article_html(
+                    resp.text,
+                    base_url=str(resp.url),
+                    upcoming_players_only=self.upcoming_players_only,
+                )
+                image_url = image_url or str(details["image_url"] or "")
+                summary = summary or str(details["summary"] or "")
+                published_at = published_at or str(details["published_at"] or "")
+                body = str(details["body"] or body or "")
+                extra_images = tuple(details["extra_images"]) if details["extra_images"] else extra_images
+            except Exception as exc:
+                logger.debug("Could not enrich article %s: %s", item.url, exc)
 
-        category = classify_news(title, summary, official=(item.source == "EA Official"))
+        category = (
+            "Upcoming Players"
+            if (self.upcoming_players_only or item.category == "Upcoming Players")
+            else classify_news(title, summary, official=(item.source == "EA Official"))
+        )
 
         if self.prefer_russian and self.translate_to_russian:
             if title and not has_cyrillic(title):
@@ -866,6 +1282,45 @@ class NewsFetcher:
             body=body,
             extra_images=extra_images,
         )
+
+    async def _fetch_mrbeliever_upcoming_players(self, client) -> list[NewsItem]:
+        # 1. Primary: MrBelieverHub WordPress REST API (fc-mobile-news category)
+        try:
+            resp = await client.get(MRBELIEVER_WP_NEWS_URL)
+            resp.raise_for_status()
+            payload = resp.json()
+            if isinstance(payload, list):
+                items = parse_mrbeliever_wp_posts(
+                    payload,
+                    upcoming_only=self.upcoming_players_only,
+                )
+                if items:
+                    logger.info(
+                        "Fetched %d upcoming-player news items from MrBelieverHub WP API",
+                        len(items),
+                    )
+                    return items
+        except Exception as exc:
+            logger.warning("Failed to fetch MrBelieverHub WP news API: %s", exc)
+
+        # 2. Fallback: MrBelieverHub HTML news listing
+        try:
+            resp = await client.get(MRBELIEVER_NEWS_PAGE_URL)
+            resp.raise_for_status()
+            items = parse_mrbeliever_news_html(
+                resp.text,
+                base_url=str(resp.url),
+                upcoming_only=self.upcoming_players_only,
+            )
+            if items:
+                logger.info(
+                    "Fetched %d upcoming-player news items from MrBelieverHub HTML fallback",
+                    len(items),
+                )
+                return items
+        except Exception as exc:
+            logger.warning("Failed to fetch MrBelieverHub HTML news page: %s", exc)
+        return []
 
     async def _fetch_ea_official(self, client) -> list[NewsItem]:
         urls = [EA_NEWS_URL_RU, EA_NEWS_URL] if self.prefer_russian else [EA_NEWS_URL]

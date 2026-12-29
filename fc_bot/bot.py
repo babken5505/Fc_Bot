@@ -147,7 +147,7 @@ class FCMobileBot:
         await app.bot.set_my_commands(
             [
                 BotCommand("start", "Subscribe & open main menu"),
-                BotCommand("news", "Latest 1-2 FC Mobile picture news (RU preferred)"),
+                BotCommand("news", "Upcoming next-week players (e.g. Winter Wonders Week 3)"),
                 BotCommand("players", "Latest event 122-124 cards, shard costs & stats"),
                 BotCommand("shards", "Full latest event 122-124 shard cost list"),
                 BotCommand("codes", "Latest 2 active FC Mobile redeem codes"),
@@ -321,15 +321,27 @@ class FCMobileBot:
         lim = limit if limit is not None else self.settings.max_picture_news
         items: list[NewsItem] = []
         if not force_refresh:
-            items = self.storage.get_recent_news(limit=lim, with_image_only=True)
+            items = self.storage.get_recent_news(
+                limit=lim,
+                with_image_only=True,
+                category="Upcoming Players",
+            )
         if force_refresh or not items:
             fetched = await self.news_fetcher.fetch_all()
             if fetched:
                 self.storage.record_news(fetched)
                 self.storage.set_meta("news_seeded", "1")
-            items = self.storage.get_recent_news(limit=lim, with_image_only=True)
+            items = self.storage.get_recent_news(
+                limit=lim,
+                with_image_only=True,
+                category="Upcoming Players",
+            )
             if not items:
-                items = self.storage.get_recent_news(limit=lim, with_image_only=False)
+                items = self.storage.get_recent_news(
+                    limit=lim,
+                    with_image_only=False,
+                    category="Upcoming Players",
+                )
         return items
 
     async def _send_news_browser_card(
@@ -918,7 +930,7 @@ class FCMobileBot:
         if not update.message:
             return
         status_msg = await update.message.reply_text(
-            "🔄 Checking EA Official News, RenderZ New Players &amp; Redeem Code trackers...",
+            "🔄 Checking Upcoming Next-Week Players News, RenderZ Players &amp; Redeem Code trackers...",
             parse_mode=ParseMode.HTML,
         )
 
@@ -944,7 +956,7 @@ class FCMobileBot:
 
         summary_lines = [
             "✅ <b>Refresh Complete!</b>",
-            f"• News checked: <b>{min(len(fetched_news), max_news)}</b> latest ({len(new_news[:max_news])} new)",
+            f"• Upcoming players news checked: <b>{min(len(fetched_news), max_news)}</b> latest ({len(new_news[:max_news])} new)",
             f"• RenderZ players checked: <b>{len(fetched_players)}</b> found ({len(new_players)} new)",
             f"• Redeem codes checked: <b>{min(len(fetched_codes), max_codes)}</b> latest ({len(alert_codes)} new)",
         ]
@@ -1306,7 +1318,7 @@ class FCMobileBot:
             return
 
         if data == "menu:refresh":
-            await query.edit_message_text("🔄 Checking all FC Mobile sources (EA News, RenderZ, Codes)...", parse_mode=ParseMode.HTML)
+            await query.edit_message_text("🔄 Checking all FC Mobile sources (Upcoming Players News, RenderZ, Codes)...", parse_mode=ParseMode.HTML)
             fetched_news = await self.news_fetcher.fetch_all()
             new_news = self.storage.record_news(fetched_news)
             if fetched_news:
@@ -1329,7 +1341,7 @@ class FCMobileBot:
 
             await query.edit_message_text(
                 "✅ <b>Refresh Complete!</b>\n"
-                f"• News checked: <b>{min(len(fetched_news), max_news)}</b> latest ({len(new_news[:max_news])} new)\n"
+                f"• Upcoming players news checked: <b>{min(len(fetched_news), max_news)}</b> latest ({len(new_news[:max_news])} new)\n"
                 f"• RenderZ players checked: <b>{len(fetched_players)}</b> ({len(new_players)} new)\n"
                 f"• Redeem codes checked: <b>{min(len(fetched_codes), max_codes)}</b> latest ({len(alert_codes)} new)",
                 parse_mode=ParseMode.HTML,

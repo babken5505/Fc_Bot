@@ -9,7 +9,7 @@ class NewsItem:
     item_id: str
     title: str
     url: str
-    category: str  # "Patch Notes" | "Live Event" | "Official News" | "Community News"
+    category: str  # "Upcoming Players" | "Patch Notes" | "Live Event" | "Official News" | "Community News"
     source: str
     summary: str = ""
     published_at: str = ""

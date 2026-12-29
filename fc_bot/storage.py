@@ -444,8 +444,22 @@ class Storage:
                             )
         return new_items
 
-    def get_recent_news(self, limit: int = 8, *, with_image_only: bool = False) -> list[NewsItem]:
-        where = "WHERE image_url != ''" if with_image_only else ""
+    def get_recent_news(
+        self,
+        limit: int = 8,
+        *,
+        with_image_only: bool = False,
+        category: str | None = None,
+    ) -> list[NewsItem]:
+        clauses: list[str] = []
+        params: list[object] = []
+        if with_image_only:
+            clauses.append("image_url != ''")
+        if category:
+            clauses.append("category = ?")
+            params.append(category)
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        params.append(limit)
         rows = self._conn.execute(
             f"""
             SELECT item_id, title, url, category, source, summary, published_at, image_url, body, extra_images
@@ -458,7 +472,7 @@ class Storage:
                 rowid ASC
             LIMIT ?
             """,
-            (limit,),
+            params,
         ).fetchall()
         return [self._row_to_news_item(r) for r in rows]
 

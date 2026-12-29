@@ -11,11 +11,13 @@ from fc_bot.config import Settings
 from fc_bot.fetchers.codes_fetcher import is_valid_code_token, parse_redeem_codes_html
 from fc_bot.fetchers.news_fetcher import (
     has_cyrillic,
+    is_upcoming_players_news,
     make_item_id,
     normalize_date_str,
     normalize_image_url,
     parse_article_html,
     parse_ea_news_html,
+    parse_mrbeliever_wp_posts,
     parse_rss_feed,
     translate_text_to_russian,
 )
@@ -902,13 +904,13 @@ async def test_bot_enforces_latest_two_codes_and_picture_news_and_translation(tm
     four_news = [
         NewsItem(
             f"n{i}",
-            f"Новость #{i}",
-            f"https://www.ea.com/ru/games/ea-sports-fc/fc-mobile/news/n{i}",
-            "Official News",
-            "EA Official",
+            f"Прогнозы {i}-й недели Winter Wonders",
+            f"https://mrbelieverhub.com/fc-mobile-news/winter-wonders-week-{i}",
+            "Upcoming Players",
+            "MrBelieverHub",
             published_at=f"2026-12-2{i}",
-            image_url=f"https://drop-assets.ea.com/images/{i}/img.jpg",
-            summary=f"Описание {i}",
+            image_url=f"https://backup.mrbelieverhub.com/wp-content/uploads/2026/12/w{i}.jpg",
+            summary=f"Предстоящие игроки {i}-й недели",
         )
         for i in range(1, 5)
     ]
@@ -941,7 +943,7 @@ async def test_bot_enforces_latest_two_codes_and_picture_news_and_translation(tm
         await bot.cmd_news(upd_news, fake_context)
         photo_caption = fake_context.bot.send_photo.call_args.kwargs["caption"]
         assert "1/2" in photo_caption
-        assert "Новость #4" in photo_caption
+        assert "Прогнозы 4-й недели Winter Wonders" in photo_caption
 
         # Polling a newly added old code at bottom of Beebom (index 5) does NOT spam an alert
         bot.codes_fetcher = SimpleNamespace(
@@ -957,6 +959,122 @@ async def test_bot_enforces_latest_two_codes_and_picture_news_and_translation(tm
         await bot.job_poll_codes(fake_context)
         assert fake_context.bot.send_message.call_count == 1
         assert "FRESH_TOP" in fake_context.bot.send_message.call_args.kwargs["text"]
+    finally:
+        storage.close()
+
+
+@pytest.mark.asyncio
+async def test_upcoming_next_week_players_news_filter_parser_and_storage(tmp_path):
+    # 1. Strictly keeps upcoming next-week players news and rejects guides, trivia, patch notes, and generic sales
+    assert is_upcoming_players_news("Winter Wonders Week 3 Predictions – FC Mobile 27") is True
+    assert is_upcoming_players_news("Winter Wonders Draft E/F, Week 4 Box & New Year Leaks – FC Mobile 27") is True
+    assert is_upcoming_players_news("Winter Wonders Confirmed Week 2 Players, Draft E & New Leaks – FC Mobile 27") is True
+    assert is_upcoming_players_news("FC Mobile Shapeshifters Week 2 Leaks, Rewards and Draft Players") is True
+    assert is_upcoming_players_news("Rivals Week 3 Confirmed Icons & Live Players – FC Mobile 27") is True
+    assert is_upcoming_players_news("TOTY Week 1 Upcoming Players Revealed – FC Mobile 27") is True
+
+    assert is_upcoming_players_news("Winter Sale Box B (20× 124 OVR), Draft B, Christmas Codes & TOTY Concept – FC Mobile 27") is False
+    assert is_upcoming_players_news("Rank Up Points Guide In Winter Wonders – FC Mobile 27") is False
+    assert is_upcoming_players_news("FC Mobile 27 Shapeshifters Trivia Answers (Days 1–14)") is False
+    assert is_upcoming_players_news("Rivals Event Pros & Cons – FC Mobile 27") is False
+    assert is_upcoming_players_news("New Beta, PlayStyles, Heroes & New Year 2027 Leaks – FC Mobile 27") is False
+    assert is_upcoming_players_news("EA SPORTS FC™ Mobile - FC Mobile 27 Update - Patch Notes") is False
+    assert is_upcoming_players_news("Vote Now for the EA SPORTS FC™ Team of the Year") is False
+
+    # 2. WP REST API parser extracts upcoming player tables & images while stripping non-player sections
+    wp_posts = [
+        {
+            "slug": "winter-wonders-week-3-predictions",
+            "date": "2026-12-29T10:00:00",
+            "link": "https://backup.mrbelieverhub.com/winter-wonders-week-3-predictions/",
+            "title": {"rendered": "Winter Wonders Week 3 Predictions – FC Mobile 27"},
+            "excerpt": {
+                "rendered": "<p>Official Winter Wonders Week 3 teaser: 124 GK Čech, 124 CM Hamšík, 123 CB Touré &amp; Draft E/F.</p>"
+            },
+            "_embedded": {
+                "wp:featuredmedia": [
+                    {"source_url": "https://backup.mrbelieverhub.com/wp-content/uploads/2026/12/w3_banner.jpg"}
+                ]
+            },
+            "content": {
+                "rendered": (
+                    "<p>WHAT IS UP Believers!</p>"
+                    "<h2>❄️ Winter Wonders Week 3 Teaser &amp; Predicted Trio</h2>"
+                    "<img src='https://backup.mrbelieverhub.com/wp-content/uploads/2026/12/w3_trio.jpg' />"
+                    "<table>"
+                    "<tr><th>Player</th><th>OVR / Pos</th><th>Expected Release</th></tr>"
+                    "<tr><td>Petr Čech</td><td>124 GK</td><td>Draft E (Dec 31) — 62,200 Shards</td></tr>"
+                    "<tr><td>Marek Hamšík</td><td>124 CM</td><td>Week 3 Box Card</td></tr>"
+                    "<tr><td>Kolo Touré</td><td>123 CB</td><td>Draft F (Jan 3) — 21,160 Shards</td></tr>"
+                    "</table>"
+                    "<h2>🎆 New Year Countdown &amp; Extra Time</h2>"
+                    "<p>Day 1 login bonus: 500 Rank Up Points.</p>"
+                    "<img src='https://backup.mrbelieverhub.com/wp-content/uploads/2026/12/ny_countdown.jpg' />"
+                    "<h2>📌 Related Guides &amp; Latest Video</h2>"
+                    "<ul><li>Check our Rank Up Points Guide!</li></ul>"
+                )
+            },
+        },
+        {
+            "slug": "fc-mobile-rank-up-points-guide-2026",
+            "date": "2026-12-24T10:00:00",
+            "title": {"rendered": "Rank Up Points Guide In Winter Wonders – FC Mobile 27"},
+            "excerpt": {"rendered": "<p>How to farm Rank Up Points.</p>"},
+            "content": {"rendered": "<p>Guide content.</p>"},
+        },
+    ]
+
+    parsed = parse_mrbeliever_wp_posts(wp_posts, upcoming_only=True)
+    assert len(parsed) == 1
+    item = parsed[0]
+    assert item.category == "Upcoming Players"
+    assert item.url == "https://mrbelieverhub.com/fc-mobile-news/winter-wonders-week-3-predictions"
+    assert item.published_at == "2026-12-29"
+    assert item.image_url == "https://backup.mrbelieverhub.com/wp-content/uploads/2026/12/w3_banner.jpg"
+    assert item.extra_images == ("https://backup.mrbelieverhub.com/wp-content/uploads/2026/12/w3_trio.jpg",)
+    assert "Petr Čech | 124 GK | Draft E (Dec 31) — 62,200 Shards" in item.body
+    assert "Marek Hamšík | 124 CM | Week 3 Box Card" in item.body
+    assert "Kolo Touré | 123 CB | Draft F (Jan 3) — 21,160 Shards" in item.body
+    assert "WHAT IS UP Believers" not in item.body
+    assert "New Year Countdown" not in item.body
+    assert "Rank Up Points Guide" not in item.body
+
+    # 3. /news ignores old non-upcoming EA Official articles cached in SQLite and only displays Upcoming Players
+    settings = Settings(telegram_bot_token="123456:TESTTOKEN", db_path=tmp_path / "upcoming_only.db")
+    storage = Storage(settings.db_path)
+    try:
+        old_ea_article = NewsItem(
+            item_id="old_ea",
+            title="Vote Now for the EA SPORTS FC Team of the Year",
+            url="https://www.ea.com/games/ea-sports-fc/fc-mobile/news/toty-vote",
+            category="Official News",
+            source="EA Official",
+            published_at="2026-12-30",
+            image_url="https://drop-assets.ea.com/images/toty.jpg",
+            summary="Vote now.",
+        )
+        storage.record_news([old_ea_article])
+
+        bot = FCMobileBot(
+            settings,
+            storage=storage,
+            news_fetcher=SimpleNamespace(fetch_all=AsyncMock(return_value=[item])),
+        )
+        fake_context = SimpleNamespace(
+            args=[],
+            bot=SimpleNamespace(send_message=AsyncMock(), send_photo=AsyncMock()),
+        )
+        upd_news = SimpleNamespace(
+            effective_chat=SimpleNamespace(id=303),
+            message=SimpleNamespace(reply_text=AsyncMock()),
+        )
+        await bot.cmd_news(upd_news, fake_context)
+        assert fake_context.bot.send_photo.call_count == 1
+        sent_caption = fake_context.bot.send_photo.call_args.kwargs["caption"]
+        assert "Upcoming Players" in sent_caption
+        assert "Winter Wonders Week 3 Predictions" in sent_caption
+        assert "Petr Čech" in sent_caption
+        assert "Vote Now" not in sent_caption
     finally:
         storage.close()
 

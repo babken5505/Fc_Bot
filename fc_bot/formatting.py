@@ -18,6 +18,7 @@ from fc_bot.schedule_utils import (
 OFFICIAL_REDEEM_URL = "https://redeem.fcm.ea.com"
 
 CATEGORY_EMOJI = {
+    "Upcoming Players": "🔮",
     "Patch Notes": "🛠️",
     "Live Event": "🏆",
     "Official News": "📰",
@@ -80,7 +81,7 @@ def main_menu_keyboard() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         [
             [
-                InlineKeyboardButton("📰 Picture News", callback_data="menu:news"),
+                InlineKeyboardButton("🔮 Upcoming Players", callback_data="menu:news"),
                 InlineKeyboardButton("⚽ New Players", callback_data="menu:players"),
             ],
             [
@@ -116,7 +117,7 @@ def settings_keyboard(sub: Subscriber) -> InlineKeyboardMarkup:
         [
             [
                 InlineKeyboardButton(
-                    f"📰 News & Events Alerts: {icon(sub.news_enabled)}",
+                    f"🔮 Upcoming Players Alerts: {icon(sub.news_enabled)}",
                     callback_data="toggle:news",
                 )
             ],
@@ -193,7 +194,7 @@ def news_alert_keyboard(item: NewsItem) -> InlineKeyboardMarkup:
         )
     if reader_row:
         rows.append(reader_row)
-    rows.append([InlineKeyboardButton("📰 Browse Picture News", callback_data="menu:news")])
+    rows.append([InlineKeyboardButton("🔮 Browse Upcoming Players", callback_data="menu:news")])
     return InlineKeyboardMarkup(rows)
 
 
@@ -475,7 +476,7 @@ def format_welcome_message() -> str:
     return (
         "⚽ <b>Welcome to FC Mobile Info Bot!</b>\n\n"
         "You are now subscribed to automatic alerts for:\n"
-        "• 🖼️ <b>Picture News, Patch Notes &amp; Live Events</b> (read right in Telegram)\n"
+        "• 🔮 <b>Upcoming Next-Week Players News</b> — leaks, predictions &amp; drafts (e.g. Winter Wonders Week 3)\n"
         "• ⚽ <b>New Players Chapter (from RenderZ)</b> — card pics, OVR &amp; full stats\n"
         "• 🎁 <b>Active Redeem Codes &amp; Free Rewards</b>\n"
         "• ⏰ <b>Daily &amp; Weekly Reset + Event Countdown Reminders</b>\n\n"
@@ -486,7 +487,7 @@ def format_welcome_message() -> str:
 def format_help_message() -> str:
     return (
         "⚽ <b>FC Mobile Bot Commands</b>\n\n"
-        "🖼️ /news — Latest 1–2 FC Mobile picture news (Russian preferred)\n"
+        "🔮 /news — Upcoming next-week players news (e.g. Winter Wonders Week 3)\n"
         "⚽ /players — Latest Event 122–124 OVR cards, shard costs &amp; stats (RenderZ)\n"
         "💎 /shards — Full latest event 122–124 OVR player list with Star Shard costs\n"
         "🎁 /codes — Latest 2 active FC Mobile redeem codes (tap to copy)\n"
@@ -597,10 +598,10 @@ def format_news_full_article(item: NewsItem) -> list[str]:
 def format_news_digest(items: list[NewsItem]) -> str:
     if not items:
         return (
-            "🖼️ <b>FC Mobile Picture News</b>\n\n"
-            "No articles cached yet. Tap <b>Check Now</b> or run /refresh to fetch the latest updates."
+            "🔮 <b>FC Mobile Upcoming Players News</b>\n\n"
+            "No upcoming next-week player news cached yet. Tap <b>Check Now</b> or run /refresh to fetch the latest drops."
         )
-    lines = ["📰 <b>Latest FC Mobile News, Patch Notes &amp; Events</b>\n"]
+    lines = ["🔮 <b>Upcoming FC Mobile Next-Week Players News</b>\n"]
     for idx, item in enumerate(items, 1):
         emoji = CATEGORY_EMOJI.get(item.category, "📰")
         date_suffix = f" ({esc(item.published_at)})" if item.published_at else ""
