@@ -7,7 +7,8 @@ from datetime import datetime, timezone
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup
 
 from fc_bot.fetchers.players_fetcher import humanize_event_name
-from fc_bot.models import EventCountdown, NewsItem, PlayerCard, RedeemCode, Subscriber
+from fc_bot.fetchers.top10_fetcher import POSITION_LABELS, TOP10_POSITIONS, normalize_top10_position
+from fc_bot.models import EventCountdown, NewsItem, PlayerCard, RedeemCode, Subscriber, TopPlayerEntry
 from fc_bot.schedule_utils import (
     WEEKDAY_NAMES,
     format_timedelta,
@@ -78,6 +79,10 @@ def main_menu_keyboard() -> InlineKeyboardMarkup:
                 InlineKeyboardButton("⚽ New Players", callback_data="menu:players"),
             ],
             [
+                InlineKeyboardButton("🏆 Top 10 Players", callback_data="menu:top10"),
+                InlineKeyboardButton("💎 Event Shards", callback_data="menu:shards"),
+            ],
+            [
                 InlineKeyboardButton("🎁 Redeem Codes", callback_data="menu:codes"),
                 InlineKeyboardButton("⏰ Reset Timers", callback_data="menu:reset"),
             ],
@@ -86,7 +91,6 @@ def main_menu_keyboard() -> InlineKeyboardMarkup:
                 InlineKeyboardButton("🔄 Check Now", callback_data="menu:refresh"),
             ],
             [
-                InlineKeyboardButton("💎 Event Shards", callback_data="menu:shards"),
                 InlineKeyboardButton("⚙️ Alert Settings", callback_data="menu:settings"),
             ],
         ]
@@ -459,12 +463,141 @@ def format_player_full_stats(player: PlayerCard) -> str:
     return "\n".join(lines)
 
 
+def top10_list_keyboard(position: str) -> InlineKeyboardMarkup:
+    active_pos = normalize_top10_position(position)
+    rows: list[list[InlineKeyboardButton]] = [
+        [
+            InlineKeyboardButton("🃏 Browse Cards (1–10)", callback_data=f"top10:cards:{active_pos}:0"),
+            InlineKeyboardButton("🔄 Refresh", callback_data=f"top10:refresh:{active_pos}"),
+        ]
+    ]
+    # 12 positions in 3 neat rows of 4
+    for start in range(0, len(TOP10_POSITIONS), 4):
+        group = TOP10_POSITIONS[start : start + 4]
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    f"✅ {pos}" if pos == active_pos else pos,
+                    callback_data=f"top10:pos:{pos}",
+                )
+                for pos in group
+            ]
+        )
+    rows.append([InlineKeyboardButton("🏠 Menu", callback_data="menu:home")])
+    return InlineKeyboardMarkup(rows)
+
+
+def top10_card_keyboard(
+    entry: TopPlayerEntry,
+    *,
+    index: int,
+    total: int,
+) -> InlineKeyboardMarkup:
+    pos = normalize_top10_position(entry.position)
+    rows: list[list[InlineKeyboardButton]] = []
+    if total > 1:
+        prev_idx = (index - 1) % total
+        next_idx = (index + 1) % total
+        rows.append(
+            [
+                InlineKeyboardButton("⬅️ Prev", callback_data=f"top10:cards:{pos}:{prev_idx}"),
+                InlineKeyboardButton(f"🏆 #{entry.rank} / {total}", callback_data="top10:noop"),
+                InlineKeyboardButton("Next ➡️", callback_data=f"top10:cards:{pos}:{next_idx}"),
+            ]
+        )
+    rows.append(
+        [
+            InlineKeyboardButton(f"📋 Top 10 {pos} List", callback_data=f"top10:pos:{pos}"),
+            InlineKeyboardButton("🔄 Refresh", callback_data=f"top10:refresh_cards:{pos}"),
+        ]
+    )
+    rows.append([InlineKeyboardButton("🏠 Menu", callback_data="menu:home_new")])
+    return InlineKeyboardMarkup(rows)
+
+
+def format_top10_list(position: str, entries: list[TopPlayerEntry]) -> str:
+    pos = normalize_top10_position(position)
+    pos_title = POSITION_LABELS.get(pos, pos)
+    if not entries:
+        return (
+            f"🏆 <b>Top 10 Players — {esc(pos_title)} ({esc(pos)})</b>\n\n"
+            "No rankings cached for this position yet. Tap <b>🔄 Refresh</b> to fetch from FC Mobile Forum."
+        )
+
+    updated = next((e.updated_date for e in entries if e.updated_date), "")
+    lines = [
+        f"🏆 <b>Top 10 {esc(pos_title)} ({esc(pos)})</b>",
+        f"<i>Source: FC Mobile Forum{f' • Updated {esc(updated)}' if updated else ''}</i>\n",
+    ]
+    medals = {1: "🥇", 2: "🥈", 3: "🥉"}
+    for entry in entries[:10]:
+        prefix = medals.get(entry.rank, f"<b>{entry.rank}.</b>")
+        prog = f" · <i>{esc(entry.program)}</i>" if entry.program else ""
+        lines.append(f"{prefix} <b>{esc(entry.name)}</b>{prog}")
+
+        details: list[str] = []
+        if entry.shard_value > 0:
+            details.append(f"💎 <b>{format_shards(entry.shard_value)}</b> Shards")
+        if entry.skill_moves or entry.weak_foot:
+            sm = f"{entry.skill_moves}★ SM" if entry.skill_moves else ""
+            wf = f"{entry.weak_foot}★ WF" if entry.weak_foot else ""
+            details.append(" / ".join(x for x in (sm, wf) if x))
+        if entry.preferred_foot:
+            details.append(f"🦶 {esc(entry.preferred_foot)}")
+        if details:
+            lines.append("    " + " • ".join(details))
+
+    lines.append("\n<i>Tap any position below to switch, or tap Browse Cards to view full card graphics.</i>")
+    return "\n".join(lines)
+
+
+def format_top10_card_caption(
+    entry: TopPlayerEntry,
+    *,
+    index: int | None = None,
+    total: int | None = None,
+) -> str:
+    pos = normalize_top10_position(entry.position)
+    pos_title = POSITION_LABELS.get(pos, pos)
+    counter = f"  •  <b>{index + 1}/{total}</b>" if (index is not None and total is not None) else ""
+    lines = [
+        f"🏆 <b>Top 10 {esc(pos_title)} ({esc(pos)})</b>{counter}",
+        f"<b>#{entry.rank} — {esc(entry.name)}</b>",
+    ]
+    if entry.program:
+        lines.append(f"<i>🏷️ {esc(entry.program)}</i>")
+
+    if entry.shard_value > 0:
+        lines.append(f"💎 <b>Shard Value:</b> {format_shards(entry.shard_value)} Star Shards")
+
+    profile_bits: list[str] = []
+    if entry.skill_moves:
+        profile_bits.append(f"Skill: {entry.skill_moves}★")
+    if entry.weak_foot:
+        profile_bits.append(f"WF: {entry.weak_foot}★")
+    if entry.preferred_foot:
+        profile_bits.append(f"Foot: {esc(entry.preferred_foot)}")
+    if profile_bits:
+        lines.append("\n" + " • ".join(profile_bits))
+
+    footer_bits = [f"Source: {entry.source or 'FC Mobile Forum'}"]
+    if entry.updated_date:
+        footer_bits.append(f"Updated {entry.updated_date}")
+    lines.append(f"\n<i>{' • '.join(esc(b) for b in footer_bits)}</i>")
+
+    caption = "\n".join(lines)
+    if len(caption) > 1020:
+        caption = caption[:1017].rstrip() + "..."
+    return caption
+
+
 def format_welcome_message() -> str:
     return (
         "⚽ <b>Welcome to FC Mobile Info Bot!</b>\n\n"
         "You are now subscribed to automatic alerts for:\n"
         "• 🔮 <b>Upcoming Players &amp; Next-Season Changes</b> — pictures + short bullets (no long text)\n"
         "• ⚽ <b>New Players Chapter (from RenderZ)</b> — card pics, OVR &amp; full stats\n"
+        "• 🏆 <b>Top 10 Players (from FC Mobile Forum)</b> — meta rankings by position\n"
         "• 🎁 <b>Active Redeem Codes &amp; Free Rewards</b>\n"
         "• ⏰ <b>Daily &amp; Weekly Reset + Event Countdown Reminders</b>\n\n"
         "Use the buttons below or type /help to see all commands."
@@ -476,6 +609,7 @@ def format_help_message() -> str:
         "⚽ <b>FC Mobile Bot Commands</b>\n\n"
         "🔮 /news — Upcoming next-week players &amp; next-season changes (pictures + short list)\n"
         "⚽ /players — Latest Event 122–124 OVR cards, shard costs &amp; stats (RenderZ)\n"
+        "🏆 /top10 <code>[position]</code> — Top 10 Players by position from FC Mobile Forum (e.g. /top10 st, /top10 cb)\n"
         "💎 /shards — Full latest event 122–124 OVR player list with Star Shard costs\n"
         "🎁 /codes — Latest 2 active FC Mobile redeem codes (tap to copy)\n"
         "⏰ /reset — Live countdown to Daily &amp; Weekly resets\n"

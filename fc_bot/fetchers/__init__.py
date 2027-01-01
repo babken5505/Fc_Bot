@@ -16,15 +16,29 @@ from fc_bot.fetchers.players_fetcher import (
     parse_renderz_player_detail,
     parse_renderz_players_page,
 )
+from fc_bot.fetchers.top10_fetcher import (
+    POSITION_LABELS,
+    TOP10_POSITIONS,
+    Top10Fetcher,
+    humanize_fcmf_program_from_image,
+    normalize_top10_position,
+    parse_fcmobileforum_top10_html,
+)
 
 __all__ = [
     "CodesFetcher",
     "NewsFetcher",
+    "POSITION_LABELS",
     "PlayersFetcher",
+    "TOP10_POSITIONS",
+    "Top10Fetcher",
+    "humanize_fcmf_program_from_image",
     "is_relevant_news",
     "is_season_change_news",
     "is_upcoming_players_news",
+    "normalize_top10_position",
     "parse_ea_news_html",
+    "parse_fcmobileforum_top10_html",
     "parse_mrbeliever_wp_posts",
     "parse_redeem_codes_html",
     "parse_renderz_home_latest",

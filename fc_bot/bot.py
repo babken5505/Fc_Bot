@@ -16,7 +16,7 @@ from telegram.ext import (
 from telegram.request import HTTPXRequest
 
 from fc_bot.config import Settings
-from fc_bot.fetchers import CodesFetcher, NewsFetcher, PlayersFetcher
+from fc_bot.fetchers import CodesFetcher, NewsFetcher, PlayersFetcher, Top10Fetcher, normalize_top10_position
 from fc_bot.fetchers.http_client import build_async_client
 from fc_bot.health import HealthServer
 from fc_bot.formatting import (
@@ -33,6 +33,8 @@ from fc_bot.formatting import (
     format_player_full_stats,
     format_players_shard_list,
     format_reset_status,
+    format_top10_card_caption,
+    format_top10_list,
     format_welcome_message,
     main_menu_keyboard,
     news_alert_keyboard,
@@ -41,8 +43,10 @@ from fc_bot.formatting import (
     players_browser_keyboard,
     redeem_keyboard,
     settings_keyboard,
+    top10_card_keyboard,
+    top10_list_keyboard,
 )
-from fc_bot.models import NewsItem, PlayerCard, RedeemCode
+from fc_bot.models import NewsItem, PlayerCard, RedeemCode, TopPlayerEntry
 from fc_bot.schedule_utils import WEEKDAY_NAMES, format_timedelta, parse_event_time_utc
 from fc_bot.storage import Storage
 
@@ -59,6 +63,7 @@ class FCMobileBot:
         news_fetcher: NewsFetcher | None = None,
         codes_fetcher: CodesFetcher | None = None,
         players_fetcher: PlayersFetcher | None = None,
+        top10_fetcher: Top10Fetcher | None = None,
     ) -> None:
         self.settings = settings
         self.storage = storage or Storage(settings.db_path)
@@ -70,6 +75,7 @@ class FCMobileBot:
         )
         self.codes_fetcher = codes_fetcher or CodesFetcher()
         self.players_fetcher = players_fetcher or PlayersFetcher()
+        self.top10_fetcher = top10_fetcher or Top10Fetcher()
         self._health_server: HealthServer | None = None
 
         if settings.default_chat_id is not None:
@@ -109,6 +115,7 @@ class FCMobileBot:
         app.add_handler(CommandHandler("help", self.cmd_help))
         app.add_handler(CommandHandler("news", self.cmd_news))
         app.add_handler(CommandHandler("players", self.cmd_players))
+        app.add_handler(CommandHandler("top10", self.cmd_top10))
         app.add_handler(CommandHandler("shards", self.cmd_shards))
         app.add_handler(CommandHandler("codes", self.cmd_codes))
         app.add_handler(CommandHandler("refresh", self.cmd_refresh))
@@ -149,6 +156,7 @@ class FCMobileBot:
                 BotCommand("start", "Subscribe & open main menu"),
                 BotCommand("news", "Upcoming players & next-season changes (pictures)"),
                 BotCommand("players", "Latest event 122-124 cards, shard costs & stats"),
+                BotCommand("top10", "Top 10 Players by position (FC Mobile Forum)"),
                 BotCommand("shards", "Full latest event 122-124 shard cost list"),
                 BotCommand("codes", "Latest 2 active FC Mobile redeem codes"),
                 BotCommand("reset", "Daily & weekly reset countdown timers"),
@@ -197,6 +205,14 @@ class FCMobileBot:
             interval=self.settings.player_poll_interval_minutes * 60,
             first=15,
             name="poll_players",
+        )
+
+        # Refresh FC Mobile Forum Top 10 Players periodically (first run after 25s)
+        jq.run_repeating(
+            self.job_poll_top10,
+            interval=max(30, self.settings.player_poll_interval_minutes) * 60,
+            first=25,
+            name="poll_top10",
         )
 
         # Check custom event countdown thresholds every minute
@@ -635,6 +651,141 @@ class FCMobileBot:
 
         await self._send_players_browser_card(context, chat_id, players, section=section, index=idx)
 
+    # --- FC Mobile Forum Top 10 Players helpers ---
+
+    async def _load_top10(
+        self,
+        position: str = "ST",
+        *,
+        force_refresh: bool = False,
+    ) -> list[TopPlayerEntry]:
+        pos = normalize_top10_position(position)
+        entries: list[TopPlayerEntry] = []
+        if not force_refresh:
+            entries = self.storage.list_top10_players(pos, limit=10)
+        if force_refresh or not entries:
+            fetched = await self.top10_fetcher.fetch_position(pos, limit=10)
+            if fetched:
+                self.storage.record_top10_players(fetched)
+            entries = self.storage.list_top10_players(pos, limit=10)
+        return entries
+
+    async def _safe_send_top10_card(
+        self,
+        context: ContextTypes.DEFAULT_TYPE,
+        chat_id: int,
+        entry: TopPlayerEntry,
+        *,
+        caption: str,
+        reply_markup=None,
+    ) -> None:
+        candidate_urls = [u for u in (entry.image_url, entry.render_url) if u]
+        for url in candidate_urls:
+            try:
+                await context.bot.send_photo(
+                    chat_id=chat_id,
+                    photo=url,
+                    caption=caption,
+                    parse_mode=ParseMode.HTML,
+                    reply_markup=reply_markup,
+                )
+                return
+            except Forbidden:
+                logger.info("Chat %s blocked the bot; removing subscriber.", chat_id)
+                self.storage.remove_subscriber(chat_id)
+                return
+            except TelegramError as exc:
+                logger.debug("Top10 send_photo by URL failed for %s (%s); trying direct upload.", url, exc)
+                img_bytes = await self._download_image_bytes(url)
+                if img_bytes is not None:
+                    try:
+                        await context.bot.send_photo(
+                            chat_id=chat_id,
+                            photo=img_bytes,
+                            caption=caption,
+                            parse_mode=ParseMode.HTML,
+                            reply_markup=reply_markup,
+                        )
+                        return
+                    except Forbidden:
+                        self.storage.remove_subscriber(chat_id)
+                        return
+                    except TelegramError as upload_exc:
+                        logger.warning("Top10 send_photo upload failed for chat %s: %s", chat_id, upload_exc)
+
+        await self._safe_send(context, chat_id, caption, reply_markup=reply_markup, disable_web_page_preview=True)
+
+    async def _send_top10_card(
+        self,
+        context: ContextTypes.DEFAULT_TYPE,
+        chat_id: int,
+        position: str,
+        entries: list[TopPlayerEntry],
+        *,
+        index: int = 0,
+    ) -> None:
+        pos = normalize_top10_position(position)
+        if not entries:
+            await self._safe_send(
+                context,
+                chat_id,
+                format_top10_list(pos, []),
+                reply_markup=top10_list_keyboard(pos),
+            )
+            return
+        idx = index % len(entries)
+        entry = entries[idx]
+        caption = format_top10_card_caption(entry, index=idx, total=len(entries))
+        kb = top10_card_keyboard(entry, index=idx, total=len(entries))
+        await self._safe_send_top10_card(context, chat_id, entry, caption=caption, reply_markup=kb)
+
+    async def _edit_top10_card(
+        self,
+        query,
+        context: ContextTypes.DEFAULT_TYPE,
+        chat_id: int,
+        position: str,
+        entries: list[TopPlayerEntry],
+        *,
+        index: int = 0,
+    ) -> None:
+        pos = normalize_top10_position(position)
+        if not entries:
+            await self._send_top10_card(context, chat_id, pos, [], index=0)
+            return
+        idx = index % len(entries)
+        entry = entries[idx]
+        caption = format_top10_card_caption(entry, index=idx, total=len(entries))
+        kb = top10_card_keyboard(entry, index=idx, total=len(entries))
+
+        candidate_urls = [u for u in (entry.image_url, entry.render_url) if u]
+        if candidate_urls and query.message and query.message.photo:
+            for url in candidate_urls:
+                try:
+                    await query.edit_message_media(
+                        media=InputMediaPhoto(media=url, caption=caption, parse_mode=ParseMode.HTML),
+                        reply_markup=kb,
+                    )
+                    return
+                except BadRequest as exc:
+                    if "message is not modified" in str(exc).lower():
+                        return
+                    logger.debug("Top10 edit_message_media URL failed (%s); trying direct bytes.", exc)
+                    img_bytes = await self._download_image_bytes(url)
+                    if img_bytes is not None:
+                        try:
+                            await query.edit_message_media(
+                                media=InputMediaPhoto(media=img_bytes, caption=caption, parse_mode=ParseMode.HTML),
+                                reply_markup=kb,
+                            )
+                            return
+                        except TelegramError as upload_exc:
+                            logger.warning("Top10 edit_message_media upload failed: %s", upload_exc)
+                except TelegramError as exc:
+                    logger.warning("Top10 edit_message_media failed: %s", exc)
+
+        await self._send_top10_card(context, chat_id, pos, entries, index=idx)
+
     # --- Background jobs ---
 
     async def job_poll_news(self, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -725,6 +876,13 @@ class FCMobileBot:
                     caption=caption,
                     reply_markup=kb,
                 )
+
+    async def job_poll_top10(self, context: ContextTypes.DEFAULT_TYPE) -> None:
+        entries = await self.top10_fetcher.fetch_all()
+        if not entries:
+            return
+        stored = self.storage.record_top10_players(entries)
+        logger.info("Cached %d FC Mobile Forum Top 10 player rankings.", stored)
 
     async def job_pre_reset_reminder(self, context: ContextTypes.DEFAULT_TYPE) -> None:
         now = datetime.now(timezone.utc)
@@ -911,6 +1069,31 @@ class FCMobileBot:
 
         await self._send_players_browser_card(context, chat_id, players, section=section, index=0)
 
+    async def cmd_top10(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        if not update.effective_chat or not update.message:
+            return
+        chat_id = update.effective_chat.id
+        position = "ST"
+        show_cards = False
+
+        for arg in context.args or []:
+            tok = arg.strip().lower()
+            if tok in {"card", "cards", "photo", "photos"}:
+                show_cards = True
+            else:
+                position = normalize_top10_position(tok)
+
+        entries = await self._load_top10(position)
+        if show_cards:
+            await self._send_top10_card(context, chat_id, position, entries, index=0)
+            return
+
+        await update.message.reply_text(
+            format_top10_list(position, entries),
+            parse_mode=ParseMode.HTML,
+            reply_markup=top10_list_keyboard(position),
+        )
+
     async def cmd_shards(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         if not update.effective_chat or not update.message:
             return
@@ -943,7 +1126,7 @@ class FCMobileBot:
         if not update.message:
             return
         status_msg = await update.message.reply_text(
-            "🔄 Checking Upcoming Next-Week Players News, RenderZ Players &amp; Redeem Code trackers...",
+            "🔄 Checking Upcoming Next-Week Players News, RenderZ Players, Top 10 Rankings &amp; Redeem Code trackers...",
             parse_mode=ParseMode.HTML,
         )
 
@@ -956,6 +1139,10 @@ class FCMobileBot:
         new_players = self.storage.record_players(fetched_players)
         if fetched_players:
             self.storage.set_meta("players_seeded", "1")
+
+        fetched_top10 = await self.top10_fetcher.fetch_all()
+        if fetched_top10:
+            self.storage.record_top10_players(fetched_top10)
 
         fetched_codes = await self.codes_fetcher.fetch_all()
         new_codes = self.storage.record_codes(fetched_codes, refresh_ranks=True)
@@ -971,6 +1158,7 @@ class FCMobileBot:
             "✅ <b>Refresh Complete!</b>",
             f"• Upcoming players news checked: <b>{min(len(fetched_news), max_news)}</b> latest ({len(new_news[:max_news])} new)",
             f"• RenderZ players checked: <b>{len(fetched_players)}</b> found ({len(new_players)} new)",
+            f"• Top 10 rankings (FC Mobile Forum): <b>{len(fetched_top10)}</b> players updated",
             f"• Redeem codes checked: <b>{min(len(fetched_codes), max_codes)}</b> latest ({len(alert_codes)} new)",
         ]
         await status_msg.edit_text(
@@ -1197,6 +1385,71 @@ class FCMobileBot:
             await self._send_players_shard_list(context, chat_id, players, section="event")
             return
 
+        if data == "menu:top10":
+            pos = "ST"
+            entries = await self._load_top10(pos)
+            text = format_top10_list(pos, entries)
+            kb = top10_list_keyboard(pos)
+            if query.message and query.message.photo:
+                await self._safe_send(context, chat_id, text, reply_markup=kb)
+            else:
+                try:
+                    await query.edit_message_text(text, parse_mode=ParseMode.HTML, reply_markup=kb)
+                except BadRequest as exc:
+                    if "message is not modified" not in str(exc).lower():
+                        await self._safe_send(context, chat_id, text, reply_markup=kb)
+            return
+
+        if data == "top10:noop":
+            return
+
+        if data.startswith("top10:pos:"):
+            pos = normalize_top10_position(data.split(":", 2)[2])
+            entries = await self._load_top10(pos)
+            text = format_top10_list(pos, entries)
+            kb = top10_list_keyboard(pos)
+            if query.message and query.message.photo:
+                await self._safe_send(context, chat_id, text, reply_markup=kb)
+            else:
+                try:
+                    await query.edit_message_text(text, parse_mode=ParseMode.HTML, reply_markup=kb)
+                except BadRequest as exc:
+                    if "message is not modified" not in str(exc).lower():
+                        await self._safe_send(context, chat_id, text, reply_markup=kb)
+            return
+
+        if data.startswith("top10:refresh:"):
+            pos = normalize_top10_position(data.split(":", 2)[2])
+            entries = await self._load_top10(pos, force_refresh=True)
+            text = format_top10_list(pos, entries)
+            kb = top10_list_keyboard(pos)
+            if query.message and query.message.photo:
+                await self._safe_send(context, chat_id, text, reply_markup=kb)
+            else:
+                try:
+                    await query.edit_message_text(text, parse_mode=ParseMode.HTML, reply_markup=kb)
+                except BadRequest as exc:
+                    if "message is not modified" not in str(exc).lower():
+                        await self._safe_send(context, chat_id, text, reply_markup=kb)
+            return
+
+        if data.startswith("top10:cards:"):
+            parts = data.split(":")
+            pos = normalize_top10_position(parts[2] if len(parts) > 2 else "ST")
+            try:
+                target_idx = int(parts[3]) if len(parts) > 3 else 0
+            except ValueError:
+                target_idx = 0
+            entries = await self._load_top10(pos)
+            await self._edit_top10_card(query, context, chat_id, pos, entries, index=target_idx)
+            return
+
+        if data.startswith("top10:refresh_cards:"):
+            pos = normalize_top10_position(data.split(":", 2)[2])
+            entries = await self._load_top10(pos, force_refresh=True)
+            await self._edit_top10_card(query, context, chat_id, pos, entries, index=0)
+            return
+
         if data == "players:noop":
             return
 
@@ -1331,7 +1584,7 @@ class FCMobileBot:
             return
 
         if data == "menu:refresh":
-            await query.edit_message_text("🔄 Checking all FC Mobile sources (Upcoming Players News, RenderZ, Codes)...", parse_mode=ParseMode.HTML)
+            await query.edit_message_text("🔄 Checking all FC Mobile sources (Upcoming Players News, RenderZ, Top 10, Codes)...", parse_mode=ParseMode.HTML)
             fetched_news = await self.news_fetcher.fetch_all()
             new_news = self.storage.record_news(fetched_news)
             if fetched_news:
@@ -1341,6 +1594,10 @@ class FCMobileBot:
             new_players = self.storage.record_players(fetched_players)
             if fetched_players:
                 self.storage.set_meta("players_seeded", "1")
+
+            fetched_top10 = await self.top10_fetcher.fetch_all()
+            if fetched_top10:
+                self.storage.record_top10_players(fetched_top10)
 
             fetched_codes = await self.codes_fetcher.fetch_all()
             new_codes = self.storage.record_codes(fetched_codes, refresh_ranks=True)
@@ -1356,6 +1613,7 @@ class FCMobileBot:
                 "✅ <b>Refresh Complete!</b>\n"
                 f"• Upcoming players news checked: <b>{min(len(fetched_news), max_news)}</b> latest ({len(new_news[:max_news])} new)\n"
                 f"• RenderZ players checked: <b>{len(fetched_players)}</b> ({len(new_players)} new)\n"
+                f"• Top 10 rankings (FC Mobile Forum): <b>{len(fetched_top10)}</b> players updated\n"
                 f"• Redeem codes checked: <b>{min(len(fetched_codes), max_codes)}</b> latest ({len(alert_codes)} new)",
                 parse_mode=ParseMode.HTML,
                 reply_markup=main_menu_keyboard(),

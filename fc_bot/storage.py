@@ -7,7 +7,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Iterable
 
-from fc_bot.models import EventCountdown, NewsItem, PlayerCard, RedeemCode, Subscriber
+from fc_bot.models import EventCountdown, NewsItem, PlayerCard, RedeemCode, Subscriber, TopPlayerEntry
 
 _CYRILLIC_RE = re.compile(r"[А-Яа-яЁё]")
 
@@ -116,6 +116,24 @@ class Storage:
                     latest_rank INTEGER NOT NULL DEFAULT 9999,
                     top_rank INTEGER NOT NULL DEFAULT 9999,
                     fetched_at TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS top10_players (
+                    position TEXT NOT NULL,
+                    rank INTEGER NOT NULL,
+                    name TEXT NOT NULL,
+                    card_id TEXT NOT NULL DEFAULT '',
+                    program TEXT NOT NULL DEFAULT '',
+                    shard_value INTEGER NOT NULL DEFAULT 0,
+                    weak_foot INTEGER NOT NULL DEFAULT 0,
+                    skill_moves INTEGER NOT NULL DEFAULT 0,
+                    preferred_foot TEXT NOT NULL DEFAULT '',
+                    image_url TEXT NOT NULL DEFAULT '',
+                    render_url TEXT NOT NULL DEFAULT '',
+                    updated_date TEXT NOT NULL DEFAULT '',
+                    source TEXT NOT NULL DEFAULT 'FC Mobile Forum',
+                    fetched_at TEXT NOT NULL,
+                    PRIMARY KEY (position, rank)
                 );
 
                 CREATE TABLE IF NOT EXISTS bot_meta (
@@ -846,6 +864,88 @@ class Storage:
             (asset_id,),
         ).fetchone()
         return self._row_to_player(row) if row else None
+
+    # --- Top 10 Players (FC Mobile Forum) ---
+
+    @staticmethod
+    def _row_to_top10_player(row: sqlite3.Row) -> TopPlayerEntry:
+        return TopPlayerEntry(
+            position=row["position"],
+            rank=int(row["rank"]),
+            name=row["name"],
+            card_id=row["card_id"],
+            program=row["program"],
+            shard_value=int(row["shard_value"]),
+            weak_foot=int(row["weak_foot"]),
+            skill_moves=int(row["skill_moves"]),
+            preferred_foot=row["preferred_foot"],
+            image_url=row["image_url"],
+            render_url=row["render_url"],
+            updated_date=row["updated_date"],
+            source=row["source"],
+        )
+
+    def record_top10_players(self, entries: Iterable[TopPlayerEntry]) -> int:
+        """Replace cached Top 10 players for each position present in `entries`."""
+        items = list(entries)
+        if not items:
+            return 0
+        now = _utc_now_iso()
+        by_pos: dict[str, list[TopPlayerEntry]] = {}
+        for item in items:
+            pos = item.position.strip().upper()
+            if not pos:
+                continue
+            by_pos.setdefault(pos, []).append(item)
+
+        count = 0
+        with self._conn:
+            for pos, pos_items in by_pos.items():
+                self._conn.execute("DELETE FROM top10_players WHERE position = ?", (pos,))
+                for item in sorted(pos_items, key=lambda e: e.rank):
+                    self._conn.execute(
+                        """
+                        INSERT INTO top10_players (
+                            position, rank, name, card_id, program, shard_value,
+                            weak_foot, skill_moves, preferred_foot,
+                            image_url, render_url, updated_date, source, fetched_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            pos,
+                            int(item.rank),
+                            item.name,
+                            item.card_id,
+                            item.program,
+                            int(item.shard_value),
+                            int(item.weak_foot),
+                            int(item.skill_moves),
+                            item.preferred_foot,
+                            item.image_url,
+                            item.render_url,
+                            item.updated_date,
+                            item.source or "FC Mobile Forum",
+                            now,
+                        ),
+                    )
+                    count += 1
+        return count
+
+    def list_top10_players(self, position: str, *, limit: int = 10) -> list[TopPlayerEntry]:
+        pos = (position or "ST").strip().upper()
+        rows = self._conn.execute(
+            """
+            SELECT position, rank, name, card_id, program, shard_value,
+                   weak_foot, skill_moves, preferred_foot,
+                   image_url, render_url, updated_date, source
+            FROM top10_players
+            WHERE position = ?
+            ORDER BY rank ASC
+            LIMIT ?
+            """,
+            (pos, limit),
+        ).fetchall()
+        return [self._row_to_top10_player(r) for r in rows]
 
     # --- Event countdowns ---
 

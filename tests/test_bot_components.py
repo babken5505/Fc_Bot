@@ -30,6 +30,10 @@ from fc_bot.fetchers.players_fetcher import (
     parse_renderz_players_page,
     select_latest_event_players,
 )
+from fc_bot.fetchers.top10_fetcher import (
+    humanize_fcmf_program_from_image,
+    parse_fcmobileforum_top10_html,
+)
 from fc_bot.formatting import (
     format_codes_list,
     format_coins,
@@ -41,10 +45,14 @@ from fc_bot.formatting import (
     format_players_shard_list,
     format_reset_status,
     format_shards,
+    format_top10_card_caption,
+    format_top10_list,
+    main_menu_keyboard,
     news_browser_keyboard,
+    top10_list_keyboard,
 )
 from fc_bot.health import HealthServer
-from fc_bot.models import NewsItem, PlayerCard, RedeemCode
+from fc_bot.models import NewsItem, PlayerCard, RedeemCode, TopPlayerEntry
 from fc_bot.schedule_utils import (
     format_timedelta,
     get_next_daily_reset,
@@ -1126,5 +1134,145 @@ async def test_upcoming_next_week_players_news_filter_parser_and_storage(tmp_pat
         assert "Vote Now" not in sent_caption
     finally:
         storage.close()
+
+
+@pytest.mark.asyncio
+async def test_fcmobileforum_top10_parser_storage_formatting_and_bot(tmp_path):
+    # 1. Verify Next.js RSC split-chunk parsing (including UTF-8 accents & top-10 slicing)
+    chunk_a = (
+        '28:["$","$L31",null,{"categoryValue":"top-10","position":"ST","basePath":"/top-20","initialPlayers":['
+        '{"id":"ST-top-10-1","name":"Dembélé","image":"https://cdn.fcmobileforum.com/players/231443_UTOTS26_LIVE_f3119ecf.png",'
+        '"position":"ST","rank":1,"marketValue":"150000","weakFoot":5,"skillMoves":5,"updatedDate":"25 December 2026","cardId":"24044726","preferredFoot":"Left"},'
+        '{"id":"ST-top-10-2","name":"Ronaldo","image":"https://cdn.fcmobileforum.com/players/237064_BD27_ICON_2_fea01ca0.png",'
+    )
+    chunk_b = (
+        '"position":"ST","rank":2,"marketValue":"67505","weakFoot":5,"skillMoves":5,"updatedDate":"25 December 2026","cardId":"30922856","preferredFoot":"Right"},'
+        '{"id":"ST-top-10-3","name":"Pelé","image":"https://cdn.fcmobileforum.com/players/237068_RV27_ICON_4726c88a.png",'
+        '"position":"ST","rank":3,"marketValue":"62445","weakFoot":4,"skillMoves":5,"updatedDate":"25 December 2026","cardId":"30924048","preferredFoot":"Right"}'
+        ']}]'
+    )
+    import json
+
+    sample_html = (
+        "<html><body>"
+        f"<script>self.__next_f.push([1,{json.dumps(chunk_a)}])</script>"
+        f"<script>self.__next_f.push([1,{json.dumps(chunk_b)}])</script>"
+        "</body></html>"
+    )
+    parsed = parse_fcmobileforum_top10_html(sample_html, "st", limit=10)
+    assert len(parsed) == 3
+    assert parsed[0].rank == 1 and parsed[0].name == "Dembélé"
+    assert parsed[0].program == "UTOTS 26"
+    assert parsed[0].shard_value == 150000
+    assert parsed[0].image_url == "https://fcmobileforum.com/api/og/player/24044726"
+    assert parsed[1].name == "Ronaldo" and parsed[1].program == "Ballon d'Or 27 Icon"
+    assert parsed[2].name == "Pelé" and parsed[2].program == "Rivals 27 Icon"
+    assert humanize_fcmf_program_from_image("https://cdn.fcmobileforum.com/players/4000_WW27_ICON_31f30b93.png") == "Winter Wonders 27 Icon"
+
+    # 2. Verify main menu includes the "Top 10 Players" label
+    menu_kb = main_menu_keyboard()
+    menu_buttons = [(btn.text, btn.callback_data) for row in menu_kb.inline_keyboard for btn in row]
+    assert any("Top 10 Players" in text and cb == "menu:top10" for text, cb in menu_buttons)
+
+    # 3. Verify formatting & keyboards
+    list_text = format_top10_list("ST", parsed)
+    assert "Top 10 Strikers (ST)" in list_text
+    assert "FC Mobile Forum" in list_text
+    assert "Dembélé" in list_text and "150,000" in list_text
+    assert "Ronaldo" in list_text and "Ballon d&#x27;Or 27 Icon" in list_text
+
+    pos_kb = top10_list_keyboard("ST")
+    pos_labels = [btn.text for row in pos_kb.inline_keyboard for btn in row]
+    assert "✅ ST" in pos_labels and "CB" in pos_labels and "GK" in pos_labels
+
+    card_cap = format_top10_card_caption(parsed[0], index=0, total=3)
+    assert "#1 — Dembélé" in card_cap
+    assert "150,000 Star Shards" in card_cap
+    assert len(card_cap) <= 1024
+
+    # 4. Storage persistence & bot handlers (/top10, menu:top10, top10:pos:CB, top10:cards:ST:0)
+    cb_entry = TopPlayerEntry(
+        position="CB",
+        rank=1,
+        name="Cannavaro",
+        card_id="30922826",
+        program="Ballon d'Or 27 Icon",
+        shard_value=58500,
+        weak_foot=3,
+        skill_moves=2,
+        preferred_foot="Right",
+        image_url="https://fcmobileforum.com/api/og/player/30922826",
+        render_url="https://cdn.fcmobileforum.com/players/239064_BD27_ICON_ab3cdb39.png",
+        updated_date="28 December 2026",
+    )
+
+    settings = Settings(telegram_bot_token="123456:TESTTOKEN", db_path=tmp_path / "top10.db")
+    storage = Storage(settings.db_path)
+    fake_top10_fetcher = SimpleNamespace(
+        fetch_position=AsyncMock(side_effect=lambda pos, limit=10: parsed if pos == "ST" else [cb_entry]),
+        fetch_all=AsyncMock(return_value=[*parsed, cb_entry]),
+    )
+    bot = FCMobileBot(settings, storage=storage, top10_fetcher=fake_top10_fetcher)
+    fake_context = SimpleNamespace(
+        args=[],
+        bot=SimpleNamespace(send_message=AsyncMock(), send_photo=AsyncMock()),
+    )
+
+    try:
+        # /top10 fetches ST and caches it in SQLite
+        reply_mock = AsyncMock()
+        upd_cmd = SimpleNamespace(
+            effective_chat=SimpleNamespace(id=404),
+            message=SimpleNamespace(reply_text=reply_mock),
+        )
+        await bot.cmd_top10(upd_cmd, fake_context)
+        assert "Dembélé" in reply_mock.call_args.args[0]
+        assert len(storage.list_top10_players("ST")) == 3
+
+        # Callback menu:top10 edits message with cached ST Top 10
+        edit_text_mock = AsyncMock()
+        query_menu = SimpleNamespace(
+            data="menu:top10",
+            answer=AsyncMock(),
+            edit_message_text=edit_text_mock,
+            message=SimpleNamespace(photo=[]),
+        )
+        await bot.on_callback(
+            SimpleNamespace(callback_query=query_menu, effective_chat=SimpleNamespace(id=404)),
+            fake_context,
+        )
+        assert "Top 10 Strikers (ST)" in edit_text_mock.call_args.args[0]
+
+        # Callback top10:pos:CB fetches CB rankings
+        edit_cb_mock = AsyncMock()
+        query_cb = SimpleNamespace(
+            data="top10:pos:CB",
+            answer=AsyncMock(),
+            edit_message_text=edit_cb_mock,
+            message=SimpleNamespace(photo=[]),
+        )
+        await bot.on_callback(
+            SimpleNamespace(callback_query=query_cb, effective_chat=SimpleNamespace(id=404)),
+            fake_context,
+        )
+        assert "Cannavaro" in edit_cb_mock.call_args.args[0]
+
+        # Callback top10:cards:ST:0 sends OG card photo
+        query_cards = SimpleNamespace(
+            data="top10:cards:ST:0",
+            answer=AsyncMock(),
+            message=SimpleNamespace(photo=[]),
+        )
+        await bot.on_callback(
+            SimpleNamespace(callback_query=query_cards, effective_chat=SimpleNamespace(id=404)),
+            fake_context,
+        )
+        assert fake_context.bot.send_photo.call_count == 1
+        photo_kwargs = fake_context.bot.send_photo.call_args.kwargs
+        assert photo_kwargs["photo"] == "https://fcmobileforum.com/api/og/player/24044726"
+        assert "#1 — Dembélé" in photo_kwargs["caption"]
+    finally:
+        storage.close()
+
 
 

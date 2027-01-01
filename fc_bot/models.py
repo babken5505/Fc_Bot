@@ -72,6 +72,23 @@ class PlayerCard:
 
 
 @dataclass(frozen=True)
+class TopPlayerEntry:
+    position: str
+    rank: int
+    name: str
+    card_id: str = ""
+    program: str = ""
+    shard_value: int = 0
+    weak_foot: int = 0
+    skill_moves: int = 0
+    preferred_foot: str = ""
+    image_url: str = ""
+    render_url: str = ""
+    updated_date: str = ""
+    source: str = "FC Mobile Forum"
+
+
+@dataclass(frozen=True)
 class Subscriber:
     chat_id: int
     news_enabled: bool = True
