@@ -80,17 +80,14 @@ def main_menu_keyboard() -> InlineKeyboardMarkup:
             ],
             [
                 InlineKeyboardButton("🏆 Top 10 Players", callback_data="menu:top10"),
-                InlineKeyboardButton("💎 Event Shards", callback_data="menu:shards"),
-            ],
-            [
                 InlineKeyboardButton("🎁 Redeem Codes", callback_data="menu:codes"),
+            ],
+            [
                 InlineKeyboardButton("⏰ Reset Timers", callback_data="menu:reset"),
-            ],
-            [
                 InlineKeyboardButton("📅 Events", callback_data="menu:events"),
-                InlineKeyboardButton("🔄 Check Now", callback_data="menu:refresh"),
             ],
             [
+                InlineKeyboardButton("🔄 Check Now", callback_data="menu:refresh"),
                 InlineKeyboardButton("⚙️ Alert Settings", callback_data="menu:settings"),
             ],
         ]
@@ -628,7 +625,6 @@ def format_help_message() -> str:
         "🔮 /news — Upcoming next-week players &amp; next-season changes (pictures + short list)\n"
         "⚽ /players — Latest Event 122–124 OVR cards, shard costs &amp; stats (RenderZ)\n"
         "🏆 /top10 <code>[position]</code> — Top 10 Players by position from FC Mobile Forum (e.g. /top10 st, /top10 cb)\n"
-        "💎 /shards — Full latest event 122–124 OVR player list with Star Shard costs\n"
         "🎁 /codes — Latest 2 active FC Mobile redeem codes (tap to copy)\n"
         "⏰ /reset — Live countdown to Daily &amp; Weekly resets\n"
         "📅 /events — View your tracked event countdowns\n"

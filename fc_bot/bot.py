@@ -121,7 +121,6 @@ class FCMobileBot:
         app.add_handler(CommandHandler("news", self.cmd_news))
         app.add_handler(CommandHandler("players", self.cmd_players))
         app.add_handler(CommandHandler("top10", self.cmd_top10))
-        app.add_handler(CommandHandler("shards", self.cmd_shards))
         app.add_handler(CommandHandler("codes", self.cmd_codes))
         app.add_handler(CommandHandler("refresh", self.cmd_refresh))
         app.add_handler(CommandHandler("reset", self.cmd_reset))
@@ -162,7 +161,6 @@ class FCMobileBot:
                 BotCommand("news", "Upcoming players & next-season changes (pictures)"),
                 BotCommand("players", "Latest event 122-124 cards, shard costs & stats"),
                 BotCommand("top10", "Top 10 Players by position (FC Mobile Forum)"),
-                BotCommand("shards", "Full latest event 122-124 shard cost list"),
                 BotCommand("codes", "Latest 2 active FC Mobile redeem codes"),
                 BotCommand("reset", "Daily & weekly reset countdown timers"),
                 BotCommand("events", "View tracked event countdowns"),
@@ -1179,15 +1177,6 @@ class FCMobileBot:
 
         await self._send_top10_grid(context, chat_id, position, entries)
 
-    async def cmd_shards(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-        if not update.effective_chat or not update.message:
-            return
-        section = "event"
-        if context.args:
-            section = self._normalize_player_section(context.args[0])
-        players = await self._load_players(section=section)
-        await self._send_players_shard_list(context, update.effective_chat.id, players, section=section)
-
     async def cmd_codes(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         if not update.message:
             return
@@ -1463,11 +1452,6 @@ class FCMobileBot:
         if data == "menu:players":
             players = await self._load_players(section="event")
             await self._send_players_browser_card(context, chat_id, players, section="event", index=0)
-            return
-
-        if data == "menu:shards":
-            players = await self._load_players(section="event")
-            await self._send_players_shard_list(context, chat_id, players, section="event")
             return
 
         if data == "menu:top10":

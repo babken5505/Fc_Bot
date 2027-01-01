@@ -1170,10 +1170,11 @@ async def test_fcmobileforum_top10_parser_storage_formatting_and_bot(tmp_path):
     assert parsed[2].name == "Pelé" and parsed[2].program == "Rivals 27 Icon"
     assert humanize_fcmf_program_from_image("https://cdn.fcmobileforum.com/players/4000_WW27_ICON_31f30b93.png") == "Winter Wonders 27 Icon"
 
-    # 2. Verify main menu includes the "Top 10 Players" label
+    # 2. Verify main menu includes "Top 10 Players" and does not include "Event Shards"
     menu_kb = main_menu_keyboard()
     menu_buttons = [(btn.text, btn.callback_data) for row in menu_kb.inline_keyboard for btn in row]
     assert any("Top 10 Players" in text and cb == "menu:top10" for text, cb in menu_buttons)
+    assert not any("Event Shards" in text or cb == "menu:shards" for text, cb in menu_buttons)
 
     # 3. Verify formatting & keyboards
     list_text = format_top10_list("ST", parsed)
