@@ -34,6 +34,7 @@ from fc_bot.formatting import (
     format_players_shard_list,
     format_reset_status,
     format_top10_card_caption,
+    format_top10_grid_caption,
     format_top10_list,
     format_welcome_message,
     main_menu_keyboard,
@@ -49,6 +50,7 @@ from fc_bot.formatting import (
 from fc_bot.models import NewsItem, PlayerCard, RedeemCode, TopPlayerEntry
 from fc_bot.schedule_utils import WEEKDAY_NAMES, format_timedelta, parse_event_time_utc
 from fc_bot.storage import Storage
+from fc_bot.top10_image import Top10GridRenderer
 
 logger = logging.getLogger(__name__)
 
@@ -64,6 +66,7 @@ class FCMobileBot:
         codes_fetcher: CodesFetcher | None = None,
         players_fetcher: PlayersFetcher | None = None,
         top10_fetcher: Top10Fetcher | None = None,
+        top10_renderer: Top10GridRenderer | None = None,
     ) -> None:
         self.settings = settings
         self.storage = storage or Storage(settings.db_path)
@@ -76,6 +79,8 @@ class FCMobileBot:
         self.codes_fetcher = codes_fetcher or CodesFetcher()
         self.players_fetcher = players_fetcher or PlayersFetcher()
         self.top10_fetcher = top10_fetcher or Top10Fetcher()
+        cache_dir = None if str(settings.db_path) == ":memory:" else (settings.db_path.parent / "top10_cache")
+        self.top10_renderer = top10_renderer or Top10GridRenderer(cache_dir=cache_dir)
         self._health_server: HealthServer | None = None
 
         if settings.default_chat_id is not None:
@@ -786,6 +791,80 @@ class FCMobileBot:
 
         await self._send_top10_card(context, chat_id, pos, entries, index=idx)
 
+    async def _send_top10_grid(
+        self,
+        context: ContextTypes.DEFAULT_TYPE,
+        chat_id: int,
+        position: str,
+        entries: list[TopPlayerEntry],
+        *,
+        force_render: bool = False,
+    ) -> None:
+        pos = normalize_top10_position(position)
+        kb = top10_list_keyboard(pos)
+        if not entries:
+            await self._safe_send(context, chat_id, format_top10_list(pos, []), reply_markup=kb)
+            return
+
+        grid_bytes = await self.top10_renderer.render(pos, entries, force_refresh=force_render)
+        if grid_bytes:
+            caption = format_top10_grid_caption(pos, entries)
+            try:
+                await context.bot.send_photo(
+                    chat_id=chat_id,
+                    photo=grid_bytes,
+                    caption=caption,
+                    parse_mode=ParseMode.HTML,
+                    reply_markup=kb,
+                )
+                return
+            except Forbidden:
+                logger.info("Chat %s blocked the bot; removing subscriber.", chat_id)
+                self.storage.remove_subscriber(chat_id)
+                return
+            except TelegramError as exc:
+                logger.warning("Top10 grid send_photo failed for chat %s: %s", chat_id, exc)
+
+        await self._safe_send(context, chat_id, format_top10_list(pos, entries), reply_markup=kb)
+
+    async def _edit_or_send_top10_grid(
+        self,
+        query,
+        context: ContextTypes.DEFAULT_TYPE,
+        chat_id: int,
+        position: str,
+        entries: list[TopPlayerEntry],
+        *,
+        force_render: bool = False,
+    ) -> None:
+        pos = normalize_top10_position(position)
+        kb = top10_list_keyboard(pos)
+        if not entries:
+            await self._safe_send(context, chat_id, format_top10_list(pos, []), reply_markup=kb)
+            return
+
+        grid_bytes = await self.top10_renderer.render(pos, entries, force_refresh=force_render)
+        if grid_bytes and query.message and query.message.photo:
+            caption = format_top10_grid_caption(pos, entries)
+            try:
+                await query.edit_message_media(
+                    media=InputMediaPhoto(media=grid_bytes, caption=caption, parse_mode=ParseMode.HTML),
+                    reply_markup=kb,
+                )
+                return
+            except BadRequest as exc:
+                if "message is not modified" in str(exc).lower():
+                    return
+                logger.warning("Top10 grid edit_message_media failed: %s", exc)
+            except TelegramError as exc:
+                logger.warning("Top10 grid edit_message_media failed: %s", exc)
+
+        if grid_bytes:
+            await self._send_top10_grid(context, chat_id, pos, entries, force_render=False)
+            return
+
+        await self._safe_send(context, chat_id, format_top10_list(pos, entries), reply_markup=kb)
+
     # --- Background jobs ---
 
     async def job_poll_news(self, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -1075,11 +1154,14 @@ class FCMobileBot:
         chat_id = update.effective_chat.id
         position = "ST"
         show_cards = False
+        show_text = False
 
         for arg in context.args or []:
             tok = arg.strip().lower()
             if tok in {"card", "cards", "photo", "photos"}:
                 show_cards = True
+            elif tok in {"text", "list"}:
+                show_text = True
             else:
                 position = normalize_top10_position(tok)
 
@@ -1087,12 +1169,15 @@ class FCMobileBot:
         if show_cards:
             await self._send_top10_card(context, chat_id, position, entries, index=0)
             return
+        if show_text:
+            await update.message.reply_text(
+                format_top10_list(position, entries),
+                parse_mode=ParseMode.HTML,
+                reply_markup=top10_list_keyboard(position),
+            )
+            return
 
-        await update.message.reply_text(
-            format_top10_list(position, entries),
-            parse_mode=ParseMode.HTML,
-            reply_markup=top10_list_keyboard(position),
-        )
+        await self._send_top10_grid(context, chat_id, position, entries)
 
     async def cmd_shards(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         if not update.effective_chat or not update.message:
@@ -1388,16 +1473,7 @@ class FCMobileBot:
         if data == "menu:top10":
             pos = "ST"
             entries = await self._load_top10(pos)
-            text = format_top10_list(pos, entries)
-            kb = top10_list_keyboard(pos)
-            if query.message and query.message.photo:
-                await self._safe_send(context, chat_id, text, reply_markup=kb)
-            else:
-                try:
-                    await query.edit_message_text(text, parse_mode=ParseMode.HTML, reply_markup=kb)
-                except BadRequest as exc:
-                    if "message is not modified" not in str(exc).lower():
-                        await self._safe_send(context, chat_id, text, reply_markup=kb)
+            await self._edit_or_send_top10_grid(query, context, chat_id, pos, entries)
             return
 
         if data == "top10:noop":
@@ -1406,31 +1482,13 @@ class FCMobileBot:
         if data.startswith("top10:pos:"):
             pos = normalize_top10_position(data.split(":", 2)[2])
             entries = await self._load_top10(pos)
-            text = format_top10_list(pos, entries)
-            kb = top10_list_keyboard(pos)
-            if query.message and query.message.photo:
-                await self._safe_send(context, chat_id, text, reply_markup=kb)
-            else:
-                try:
-                    await query.edit_message_text(text, parse_mode=ParseMode.HTML, reply_markup=kb)
-                except BadRequest as exc:
-                    if "message is not modified" not in str(exc).lower():
-                        await self._safe_send(context, chat_id, text, reply_markup=kb)
+            await self._edit_or_send_top10_grid(query, context, chat_id, pos, entries)
             return
 
         if data.startswith("top10:refresh:"):
             pos = normalize_top10_position(data.split(":", 2)[2])
             entries = await self._load_top10(pos, force_refresh=True)
-            text = format_top10_list(pos, entries)
-            kb = top10_list_keyboard(pos)
-            if query.message and query.message.photo:
-                await self._safe_send(context, chat_id, text, reply_markup=kb)
-            else:
-                try:
-                    await query.edit_message_text(text, parse_mode=ParseMode.HTML, reply_markup=kb)
-                except BadRequest as exc:
-                    if "message is not modified" not in str(exc).lower():
-                        await self._safe_send(context, chat_id, text, reply_markup=kb)
+            await self._edit_or_send_top10_grid(query, context, chat_id, pos, entries, force_render=True)
             return
 
         if data.startswith("top10:cards:"):

@@ -60,6 +60,7 @@ from fc_bot.schedule_utils import (
     parse_event_time_utc,
 )
 from fc_bot.storage import Storage
+from fc_bot.top10_image import render_top10_grid_image
 
 
 def test_storage_subscribers_news_codes_and_events(tmp_path):
@@ -1190,7 +1191,11 @@ async def test_fcmobileforum_top10_parser_storage_formatting_and_bot(tmp_path):
     assert "150,000 Star Shards" in card_cap
     assert len(card_cap) <= 1024
 
-    # 4. Storage persistence & bot handlers (/top10, menu:top10, top10:pos:CB, top10:cards:ST:0)
+    # 4. Verify FC Mobile Forum style grid JPEG image renderer produces a valid high-res JPEG
+    grid_jpeg = render_top10_grid_image("ST", parsed)
+    assert grid_jpeg[:2] == b"\xff\xd8" and len(grid_jpeg) > 5000
+
+    # 5. Storage persistence & bot handlers (/top10, menu:top10, top10:pos:CB, top10:cards:ST:0)
     cb_entry = TopPlayerEntry(
         position="CB",
         rank=1,
@@ -1212,65 +1217,78 @@ async def test_fcmobileforum_top10_parser_storage_formatting_and_bot(tmp_path):
         fetch_position=AsyncMock(side_effect=lambda pos, limit=10: parsed if pos == "ST" else [cb_entry]),
         fetch_all=AsyncMock(return_value=[*parsed, cb_entry]),
     )
-    bot = FCMobileBot(settings, storage=storage, top10_fetcher=fake_top10_fetcher)
+    fake_top10_renderer = SimpleNamespace(
+        render=AsyncMock(side_effect=lambda pos, items, force_refresh=False: render_top10_grid_image(pos, items)),
+    )
+    bot = FCMobileBot(
+        settings,
+        storage=storage,
+        top10_fetcher=fake_top10_fetcher,
+        top10_renderer=fake_top10_renderer,
+    )
     fake_context = SimpleNamespace(
         args=[],
         bot=SimpleNamespace(send_message=AsyncMock(), send_photo=AsyncMock()),
     )
 
     try:
-        # /top10 fetches ST and caches it in SQLite
-        reply_mock = AsyncMock()
+        # /top10 sends the FC Mobile Forum picture grid via send_photo & caches ST in SQLite
         upd_cmd = SimpleNamespace(
             effective_chat=SimpleNamespace(id=404),
-            message=SimpleNamespace(reply_text=reply_mock),
+            message=SimpleNamespace(reply_text=AsyncMock()),
         )
         await bot.cmd_top10(upd_cmd, fake_context)
-        assert "Dembélé" in reply_mock.call_args.args[0]
+        assert fake_context.bot.send_photo.call_count == 1
+        cmd_photo_kwargs = fake_context.bot.send_photo.call_args.kwargs
+        assert isinstance(cmd_photo_kwargs["photo"], bytes) and cmd_photo_kwargs["photo"][:2] == b"\xff\xd8"
+        assert "Top 10 Strikers (ST)" in cmd_photo_kwargs["caption"]
         assert len(storage.list_top10_players("ST")) == 3
 
-        # Callback menu:top10 edits message with cached ST Top 10
-        edit_text_mock = AsyncMock()
+        # Callback menu:top10 from text menu sends the picture grid
         query_menu = SimpleNamespace(
             data="menu:top10",
             answer=AsyncMock(),
-            edit_message_text=edit_text_mock,
+            edit_message_media=AsyncMock(),
             message=SimpleNamespace(photo=[]),
         )
         await bot.on_callback(
             SimpleNamespace(callback_query=query_menu, effective_chat=SimpleNamespace(id=404)),
             fake_context,
         )
-        assert "Top 10 Strikers (ST)" in edit_text_mock.call_args.args[0]
+        assert fake_context.bot.send_photo.call_count == 2
 
-        # Callback top10:pos:CB fetches CB rankings
-        edit_cb_mock = AsyncMock()
+        # Callback top10:pos:CB from an existing photo grid edits the photo in-place with CB grid
+        edit_media_cb = AsyncMock()
         query_cb = SimpleNamespace(
             data="top10:pos:CB",
             answer=AsyncMock(),
-            edit_message_text=edit_cb_mock,
-            message=SimpleNamespace(photo=[]),
+            edit_message_media=edit_media_cb,
+            message=SimpleNamespace(photo=[object()]),
         )
         await bot.on_callback(
             SimpleNamespace(callback_query=query_cb, effective_chat=SimpleNamespace(id=404)),
             fake_context,
         )
-        assert "Cannavaro" in edit_cb_mock.call_args.args[0]
+        assert edit_media_cb.call_count == 1
+        media_arg = edit_media_cb.call_args.kwargs["media"]
+        assert "Top 10 Center Backs (CB)" in media_arg.caption
 
-        # Callback top10:cards:ST:0 sends OG card photo
+        # Callback top10:cards:ST:0 edits media in-place to individual OG full-stat card
+        edit_media_card = AsyncMock()
         query_cards = SimpleNamespace(
             data="top10:cards:ST:0",
             answer=AsyncMock(),
-            message=SimpleNamespace(photo=[]),
+            edit_message_media=edit_media_card,
+            message=SimpleNamespace(photo=[object()]),
         )
         await bot.on_callback(
             SimpleNamespace(callback_query=query_cards, effective_chat=SimpleNamespace(id=404)),
             fake_context,
         )
-        assert fake_context.bot.send_photo.call_count == 1
-        photo_kwargs = fake_context.bot.send_photo.call_args.kwargs
-        assert photo_kwargs["photo"] == "https://fcmobileforum.com/api/og/player/24044726"
-        assert "#1 — Dembélé" in photo_kwargs["caption"]
+        assert edit_media_card.call_count == 1
+        card_media = edit_media_card.call_args.kwargs["media"]
+        assert card_media.media == "https://fcmobileforum.com/api/og/player/24044726"
+        assert "#1 — Dembélé" in card_media.caption
     finally:
         storage.close()
 

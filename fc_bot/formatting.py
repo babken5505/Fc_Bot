@@ -467,7 +467,7 @@ def top10_list_keyboard(position: str) -> InlineKeyboardMarkup:
     active_pos = normalize_top10_position(position)
     rows: list[list[InlineKeyboardButton]] = [
         [
-            InlineKeyboardButton("🃏 Browse Cards (1–10)", callback_data=f"top10:cards:{active_pos}:0"),
+            InlineKeyboardButton("🃏 Inspect Cards (1–10)", callback_data=f"top10:cards:{active_pos}:0"),
             InlineKeyboardButton("🔄 Refresh", callback_data=f"top10:refresh:{active_pos}"),
         ]
     ]
@@ -483,7 +483,7 @@ def top10_list_keyboard(position: str) -> InlineKeyboardMarkup:
                 for pos in group
             ]
         )
-    rows.append([InlineKeyboardButton("🏠 Menu", callback_data="menu:home")])
+    rows.append([InlineKeyboardButton("🏠 Menu", callback_data="menu:home_new")])
     return InlineKeyboardMarkup(rows)
 
 
@@ -507,12 +507,30 @@ def top10_card_keyboard(
         )
     rows.append(
         [
-            InlineKeyboardButton(f"📋 Top 10 {pos} List", callback_data=f"top10:pos:{pos}"),
+            InlineKeyboardButton(f"🖼️ Top 10 {pos} Grid", callback_data=f"top10:pos:{pos}"),
             InlineKeyboardButton("🔄 Refresh", callback_data=f"top10:refresh_cards:{pos}"),
         ]
     )
     rows.append([InlineKeyboardButton("🏠 Menu", callback_data="menu:home_new")])
     return InlineKeyboardMarkup(rows)
+
+
+def format_top10_grid_caption(position: str, entries: list[TopPlayerEntry]) -> str:
+    """Short caption shown underneath the FC Mobile Forum-style Top 10 visual grid."""
+    pos = normalize_top10_position(position)
+    pos_title = POSITION_LABELS.get(pos, pos)
+    if not entries:
+        return (
+            f"🏆 <b>Top 10 {esc(pos_title)} ({esc(pos)})</b>\n\n"
+            "No rankings cached for this position yet. Tap <b>🔄 Refresh</b> to fetch from FC Mobile Forum."
+        )
+    updated = next((e.updated_date for e in entries if e.updated_date), "")
+    meta = f"Source: FC Mobile Forum{f' • Updated {esc(updated)}' if updated else ''}"
+    return (
+        f"🏆 <b>Top 10 {esc(pos_title)} ({esc(pos)})</b>\n"
+        f"<i>{meta}</i>\n\n"
+        "Tap any position below to switch, or tap <b>🃏 Inspect Cards (1–10)</b> for individual full-stat cards."
+    )
 
 
 def format_top10_list(position: str, entries: list[TopPlayerEntry]) -> str:
